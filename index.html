@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en" data-theme="obsidian">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#090A0F" />
+    <title>SubQ // INVADERS — CONTEXTMAXX 4M</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/src/styles/main.css" />
+
+    <meta name="description" content="SubQ // INVADERS is a 4,000,000-token typing arcade run with SubQ Snap judging, SubQ Savant verdicts, LITE and TRUE 4M modes, bosses, synthwave audio, and a shareable flight recorder certificate." />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="SubQ // INVADERS" />
+    <meta property="og:title" content="SubQ // INVADERS — CONTEXTMAXX 4M" />
+    <meta property="og:description" content="Type your way through a 4M-token arcade invasion. LITE MODE speedruns or TRUE 4M real-token marathon, judged live by SubQ." />
+    <meta property="og:url" content="https://qrpeachkz.github.io/subq-invaders/" />
+    <meta property="og:image" content="https://qrpeachkz.github.io/subq-invaders/favicon.svg" />
+    <meta property="og:image:alt" content="SubQ // INVADERS prism favicon" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:site" content="@subquadratic" />
+    <meta name="twitter:title" content="SubQ // INVADERS — CONTEXTMAXX 4M" />
+    <meta name="twitter:description" content="A 4,000,000-token typing arcade run with live SubQ Snap judging and a SubQ Savant flight recorder verdict." />
+    <meta name="twitter:image" content="https://qrpeachkz.github.io/subq-invaders/favicon.svg" />
+    <meta name="twitter:image:alt" content="SubQ // INVADERS prism favicon" />
+  </head>
+  <body>
+    <div id="appShell" data-kbd-mode="native">
+      <!-- ==================== ZONE 1: TOP HUD ==================== -->
+      <header class="top-hud">
+        <div class="hud-bar-row">
+          <div class="brand-wrap">
+            <svg class="subq-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <polygon points="12,2 21,7 21,17 12,22 3,17 3,7" stroke="#00E5FF" stroke-width="1.8" fill="rgba(0,229,255,0.12)" />
+              <polygon points="12,6 17,9 17,15 12,18 7,15 7,9" stroke="#7C5CFF" stroke-width="1.6" fill="rgba(124,92,255,0.18)" />
+              <line x1="14" y1="14" x2="20" y2="20" stroke="#FF2E93" stroke-width="2.2" stroke-linecap="round" />
+            </svg>
+            <div class="brand-title">SubQ <span>//</span> INVADERS <span class="hide-xs">4M</span></div>
+            <span id="modeBadge" class="hud-chip">LITE MODE</span>
+          </div>
+
+          <div class="hud-status" aria-label="Pilot and SubQ status">
+            <span id="pilotChip" class="hud-chip">PILOT: ANON</span>
+            <span id="snapStatusPill" class="hud-chip demo">SNAP DEMO</span>
+          </div>
+
+          <div class="hud-actions">
+            <div id="debugActions" class="debug-actions debug-only" aria-label="Debug actions">
+              <button id="btnBossSol" class="pill-btn boss-sol" type="button" title="Jump to 512K GPT 6.2 Sol Boss">512K SOL</button>
+              <button id="btnBossOpus" class="pill-btn boss-opus" type="button" title="Jump to 1M Opus 5.5 Boss">1M OPUS</button>
+              <button id="btnBossSubq" class="pill-btn boss-subq" type="button" title="Jump to 4M SubQ Final Boss">4M SUBQ</button>
+              <button id="btnOutro" class="pill-btn accent" type="button" title="Preview 128K to 4M Warp Outro">OUTRO</button>
+              <button id="btnCert" class="pill-btn" type="button" title="Preview 1200x675 PNG Certificate">CERT</button>
+              <button id="btnAdd500k" class="pill-btn boss-sol" type="button" title="Add 500K tokens for testing">+500K</button>
+            </div>
+            <button id="btnPilotSettings" class="pill-btn accent" type="button" title="Open pilot nickname and SubQ key settings">PILOT / KEY</button>
+            <button id="btnKbdHeight" class="pill-btn" type="button" title="Calibrate Docked Keyboard Height">↕</button>
+            <button id="btnKbdMode" class="pill-btn accent" type="button" title="Toggle Docked vs Native Keyboard">DOCKED</button>
+            <button id="btnOst" class="pill-btn active" type="button" title="Toggle Synthwave OST" aria-pressed="true">
+              <span class="eq-bars" id="eqBars">
+                <span class="eq-bar"></span><span class="eq-bar"></span><span class="eq-bar"></span><span class="eq-bar"></span>
+              </span>
+              <span>OST</span>
+            </button>
+            <button id="btnTheme" class="pill-btn" type="button" title="Toggle Obsidian / Paper Theme">OBS</button>
+          </div>
+        </div>
+
+        <div id="kbdHeightPopover" class="kbd-height-popover" role="dialog" aria-label="Keyboard height calibration">
+          <div class="calib-row">
+            <span class="calib-label">KEYBOARD HEIGHT</span>
+            <span id="popHeightVal" class="calib-label" style="color:var(--cyan);">210px</span>
+          </div>
+          <div class="calib-controls">
+            <button id="popMinus" class="calib-step-btn" type="button" aria-label="Decrease keyboard height">-</button>
+            <input id="popSlider" class="calib-slider" type="range" min="140" max="340" step="2" value="210" aria-label="Keyboard height slider" />
+            <button id="popPlus" class="calib-step-btn" type="button" aria-label="Increase keyboard height">+</button>
+          </div>
+        </div>
+
+        <div class="hud-telemetry">
+          <div class="tele-left">
+            <div class="token-panel">
+              <div class="tele-label">
+                <span>CONTEXT</span>
+                <span id="tokenPct">0.0%</span>
+              </div>
+              <div class="token-num"><span id="tokenVal">0</span> <span id="tokenSubMeta" class="dim">/ 4M</span></div>
+              <div class="bar-track"><div id="tokenBar" class="bar-fill"></div></div>
+            </div>
+
+            <div class="hull-timer-col">
+              <div class="hull-box">
+                <span class="tele-label" style="font-size:8px;">HULL</span>
+                <div class="hull-segs" id="hullSegs">
+                  <div class="hull-seg hp-3"></div>
+                  <div class="hull-seg hp-3"></div>
+                  <div class="hull-seg hp-3"></div>
+                </div>
+              </div>
+              <div class="timer-row">
+                <span id="timerVal">00:00.0</span>
+                <span id="langChip" class="lang-chip">EN</span>
+              </div>
+            </div>
+          </div>
+
+          <div id="rankWidget" class="rank-widget">
+            <div id="rankLetter" class="rank-letter" style="color:var(--muted);">D</div>
+            <div class="rank-meta">
+              <div class="rank-top-line">
+                <span id="rankTitle" class="rank-title">DRIBBLE</span>
+                <span id="rankMult" class="rank-mult">x1</span>
+              </div>
+              <div class="rank-decay-track">
+                <div id="rankDecayFill" class="rank-decay-fill"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- ==================== ZONE 2: PLAYFIELD + PRE-START HANGAR ==================== -->
+      <main id="playfieldWrap" class="playfield-wrap">
+        <canvas id="gameCanvas"></canvas>
+        <div id="breachVignette" class="breach-vignette"></div>
+        <div id="arcadeToast" class="arcade-toast" role="status">READY</div>
+
+        <div id="prestartOverlay" class="prestart-overlay active">
+          <div class="prestart-card">
+            <div class="prestart-header">
+              <div>
+                <div class="modal-kicker">SUBQ // 4,000,000 TOKEN RUN</div>
+                <div class="prestart-title">CONTEXTMAXX // INVADERS</div>
+              </div>
+            </div>
+
+            <div class="hangar-section">
+              <label class="field-label" for="setupNickname">PILOT NICKNAME</label>
+              <input id="setupNickname" class="text-input" type="text" maxlength="12" placeholder="PILOT_NAME" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+              <div id="nickError" class="field-error" role="alert"></div>
+            </div>
+
+            <div class="hangar-section">
+              <div class="section-head">
+                <span class="field-label">SUBQ API KEY</span>
+                <span id="keyStatusMsg" class="status-line">OPTIONAL · OFFLINE DEMO</span>
+              </div>
+              <div class="input-shell">
+                <input id="setupApiKey" class="text-input" type="password" placeholder="subq_... (optional for offline demo)" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+                <button id="btnToggleKeyVis" class="icon-btn" type="button" aria-label="Show or hide API key">SHOW</button>
+              </div>
+              <div class="key-actions">
+                <button id="btnVerifyKey" class="pill-btn accent" type="button">VERIFY KEY</button>
+                <button id="btnClearKey" class="pill-btn" type="button">CLEAR</button>
+                <a class="link-btn" href="https://console.subq.ai/" target="_blank" rel="noopener noreferrer">CONSOLE.SUBQ.AI ↗</a>
+              </div>
+              <div class="model-chips">
+                <span id="chipSnapStatus" class="status-chip demo">SNAP: DEMO</span>
+                <span id="chipSavantStatus" class="status-chip demo">SAVANT: DEMO</span>
+              </div>
+              <p class="privacy-note">Your key stays in this browser's localStorage and is sent only to api.subq.ai for Snap judging and the Savant verdict. No key? Launch the offline demo.</p>
+            </div>
+
+            <div class="hangar-section">
+              <div class="field-label">MISSION MODE</div>
+              <div class="mode-grid">
+                <button id="modeCardLite" class="mode-card selected" data-mode="lite" type="button" aria-pressed="true">
+                  <div class="mode-kicker">ARCADE SPEEDRUN</div>
+                  <div class="mode-title">LITE MODE</div>
+                  <div class="mode-desc">DMC ranks x1 → x1000 drive a 3–4 minute 4M-token speedrun with boss milestones.</div>
+                  <div class="tag-list">
+                    <span class="feature-tag accent">x1..x1000</span>
+                    <span class="feature-tag">3–4 MIN</span>
+                    <span class="feature-tag warn">512K / 1M / 4M</span>
+                  </div>
+                </button>
+                <button id="modeCardTrue4m" class="mode-card" data-mode="true4m" type="button" aria-pressed="false">
+                  <div class="mode-kicker">HARDCORE MARATHON</div>
+                  <div class="mode-title">TRUE 4M</div>
+                  <div class="mode-desc">Real typed tokens only — no multipliers, paste blocked, auto-saved checkpoint.</div>
+                  <div class="tag-list">
+                    <span class="feature-tag accent">REAL x1</span>
+                    <span class="feature-tag">NO MULTIPLIERS</span>
+                    <span class="feature-tag warn">AUTO-SAVED</span>
+                    <span class="feature-tag">≤2M BOSSES</span>
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            <div id="checkpointBanner" class="checkpoint-banner" hidden>
+              <div id="checkpointInfo" class="checkpoint-info">TRUE 4M CHECKPOINT FOUND</div>
+              <div class="checkpoint-actions">
+                <button id="btnResumeCheckpoint" class="pill-btn accent" type="button">RESUME TRUE 4M</button>
+                <button id="btnResetCheckpoint" class="pill-btn" type="button">NEW RUN</button>
+              </div>
+            </div>
+
+            <div class="type-start-box">
+              <div class="type-start-kicker">TYPE "НАЧАТЬ" OR "START" + [SPACE / . / ENTER]</div>
+              <div class="target-words-row">
+                <div id="twRu" class="target-word"></div>
+                <span style="font-family:var(--font-mono);font-size:11px;color:var(--muted);">OR</span>
+                <div id="twEn" class="target-word"></div>
+              </div>
+            </div>
+
+            <div class="launch-row">
+              <button id="btnLaunchMission" class="btn-launch" type="button">LAUNCH MISSION</button>
+              <button id="preKbdToggle" class="pill-btn accent" type="button">KBD: DOCKED</button>
+            </div>
+
+            <div id="preCalibBox" class="calib-box">
+              <div class="calib-row">
+                <span class="calib-label">KEYBOARD HEIGHT CALIBRATION</span>
+                <span id="preHeightVal" class="calib-label" style="color:var(--cyan);">210px</span>
+              </div>
+              <div class="calib-controls">
+                <button id="preMinus" class="calib-step-btn" type="button" aria-label="Decrease keyboard height">-</button>
+                <input id="preSlider" class="calib-slider" type="range" min="140" max="340" step="2" value="210" aria-label="Keyboard height slider" />
+                <button id="prePlus" class="calib-step-btn" type="button" aria-label="Increase keyboard height">+</button>
+              </div>
+            </div>
+
+            <div class="boss-preview-strip">
+              <div class="boss-chip" style="color:var(--gold);">512K · GPT 6.2 SOL</div>
+              <div class="boss-chip" style="color:var(--orange);">1M · OPUS 5.5</div>
+              <div class="boss-chip" style="color:var(--magenta);">4M · SUBQ</div>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <!-- ==================== ZONE 3: BOTTOM CONTROLS & DOCKED KEYBOARD ==================== -->
+      <footer class="bottom-dock">
+        <div class="tactical-strip">
+          <div class="auto-upg-row">
+            <div id="shardBadge" class="shard-badge">◆ 0</div>
+            <div class="auto-upg-progress">
+              <div class="auto-upg-top">
+                <span>AUTO-UPGRADE: <strong id="nextUpgLabel">+DRONE</strong></span>
+                <span id="upgRatio">0 / 15 ◆</span>
+              </div>
+              <div class="bar-track" style="height:4px;">
+                <div id="autoUpgBar" class="bar-fill" style="background:linear-gradient(90deg,var(--gold),var(--cyan));"></div>
+              </div>
+            </div>
+            <div class="sys-badges">
+              <span id="sysDrones" class="sys-pill">DRN 0</span>
+              <span id="sysRail" class="sys-pill">RAIL 1</span>
+              <span id="sysShield" class="sys-pill">SHD</span>
+            </div>
+          </div>
+
+          <div class="input-row">
+            <div class="charge-gauge">
+              <div class="charge-label">PLASMA</div>
+              <div class="charge-track"><div id="chargeFill" class="charge-fill"></div></div>
+            </div>
+
+            <div class="terminal-box" id="terminalBox">
+              <span class="caret-prefix">&gt;</span>
+              <input
+                id="wordInput"
+                type="text"
+                enterkeyhint="send"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
+                placeholder='Type target word + Space / . / Enter'
+              />
+              <span class="docked-cursor"></span>
+            </div>
+
+            <button id="fireBtn" class="fire-btn" type="button">FIRE / .</button>
+          </div>
+        </div>
+
+        <section id="dockedKbd" class="docked-kbd" aria-label="Docked Arcade Keyboard"></section>
+      </footer>
+    </div>
+
+    <!-- ==================== SETTINGS / PILOT KEY MODAL ==================== -->
+    <div id="settingsOverlay" class="overlay">
+      <div class="modal-card settings-card">
+        <div class="modal-kicker">PILOT CONSOLE // KEY SETTINGS</div>
+        <h2 class="modal-title">PILOT / KEY</h2>
+        <p class="modal-desc">Update your callsign and SubQ credentials without leaving the run. The key is stored locally and sent only to api.subq.ai.</p>
+
+        <div class="hangar-section">
+          <label class="field-label" for="settingsNickname">PILOT NICKNAME</label>
+          <input id="settingsNickname" class="text-input" type="text" maxlength="12" placeholder="PILOT_NAME" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+        </div>
+
+        <div class="hangar-section">
+          <div class="section-head">
+            <span class="field-label">SUBQ API KEY</span>
+            <span id="settingsKeyMsg" class="status-line">OPTIONAL · OFFLINE DEMO</span>
+          </div>
+          <div class="input-shell">
+            <input id="settingsApiKey" class="text-input" type="password" placeholder="subq_... (optional for offline demo)" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" />
+            <button id="btnSettingsToggleVis" class="icon-btn" type="button" aria-label="Show or hide API key">SHOW</button>
+          </div>
+          <div class="key-actions">
+            <button id="btnSettingsVerify" class="pill-btn accent" type="button">VERIFY KEY</button>
+            <button id="btnSettingsClear" class="pill-btn" type="button">CLEAR</button>
+            <a class="link-btn" href="https://console.subq.ai/" target="_blank" rel="noopener noreferrer">CONSOLE.SUBQ.AI ↗</a>
+          </div>
+          <div class="model-chips">
+            <span id="settingsSnapChip" class="status-chip demo">SNAP: DEMO</span>
+            <span id="settingsSavantChip" class="status-chip demo">SAVANT: DEMO</span>
+          </div>
+          <p class="privacy-note">No key? The game still runs in honest OFFLINE DEMO mode with local heuristics and a local certificate verdict fallback.</p>
+        </div>
+
+        <div class="btn-row">
+          <button id="btnSettingsClose" class="btn-primary" type="button">SAVE + RESUME</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== GAME OVER MODAL ==================== -->
+    <div id="gameOverOverlay" class="overlay">
+      <div class="modal-card">
+        <div class="modal-kicker" style="color:var(--crimson);">SIGNAL LOST // HULL BREACHED</div>
+        <h2 class="modal-title">TRANSMISSION TERMINATED</h2>
+        <p class="modal-desc">Your SubQ Prism hull was breached before completing the 4,000,000 token run.</p>
+        <div class="specs-grid">
+          <div class="spec-box"><div class="spec-k">TOKENS</div><div id="goTokens" class="spec-v">0</div></div>
+          <div class="spec-box"><div class="spec-k">REAL TOKENS</div><div id="goRealTokens" class="spec-v">0</div></div>
+          <div class="spec-box"><div class="spec-k">TIME</div><div id="goTime" class="spec-v">00:00.0</div></div>
+          <div class="spec-box"><div class="spec-k">PEAK RANK</div><div id="goRank" class="spec-v">D</div></div>
+        </div>
+        <button id="btnResumeFromGameOver" class="btn-primary btn-block" type="button" hidden>RESUME CHECKPOINT</button>
+        <div class="btn-row">
+          <button id="btnRetry" class="btn-primary" type="button">RETRY MISSION [ENTER]</button>
+          <button id="btnCrashPng" class="btn-secondary" type="button">DOWNLOAD CRASH PNG</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== CALLSIGN / VICTORY MODAL ==================== -->
+    <div id="callsignOverlay" class="overlay">
+      <div class="modal-card">
+        <div class="modal-kicker" style="color:var(--gold);">STAGE CLEAR // 4,000,000 TOKENS MAXED</div>
+        <h2 class="modal-title">NEW HIGH SCORE</h2>
+        <p class="modal-desc">Enter your 5-character arcade pilot callsign while SubQ Savant decodes your 4M black box.</p>
+
+        <div class="callsign-slots" id="callsignSlots">
+          <input class="cs-slot" maxlength="1" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Callsign character 1" />
+          <input class="cs-slot" maxlength="1" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Callsign character 2" />
+          <input class="cs-slot" maxlength="1" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Callsign character 3" />
+          <input class="cs-slot" maxlength="1" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Callsign character 4" />
+          <input class="cs-slot" maxlength="1" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Callsign character 5" />
+        </div>
+
+        <div class="decode-head">
+          <span id="savantDecodeLabel" class="field-label">SUBQ SAVANT DECODING 4M BLACK BOX</span>
+          <span id="savantStatusBadge" class="status-chip demo">SAVANT: DEMO</span>
+        </div>
+        <div>
+          <div class="tele-label" style="margin-bottom:4px;">
+            <span>DECODE PROGRESS</span>
+            <span id="decodePct">0%</span>
+          </div>
+          <div class="bar-track" style="height:7px;"><div id="decodeBar" class="bar-fill"></div></div>
+        </div>
+
+        <div class="lb-tabs">
+          <button id="tabPc" class="pill-btn active" type="button">PC LEAGUE</button>
+          <button id="tabMob" class="pill-btn" type="button">MOBILE LEAGUE</button>
+        </div>
+        <div id="lbList" class="lb-list">
+          <div class="lb-empty">LOCAL LEADERBOARD WILL POPULATE AFTER SAVANT VERDICT</div>
+        </div>
+
+        <div class="btn-row">
+          <button id="btnPrintCert" class="btn-primary" type="button" disabled>DECODING 4M LOG...</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== CERTIFICATE MODAL ==================== -->
+    <div id="certOverlay" class="overlay">
+      <div class="modal-card wide">
+        <div class="modal-kicker">FLIGHT RECORDER CERTIFICATE // 1200×675 PNG</div>
+        <img id="certPreviewImg" class="cert-preview-img" alt="Contextmaxx Flight Recorder Certificate" />
+        <div id="certMetaSummary" class="cert-meta">AWAITING SUBQ SAVANT FLIGHT RECORDER DATA</div>
+        <div class="btn-row">
+          <button id="btnDownloadPng" class="btn-primary" type="button">DOWNLOAD PNG</button>
+          <button id="btnCopyX" class="btn-secondary" type="button">COPY X POST</button>
+          <button id="btnPlayAgain" class="btn-secondary" type="button">PLAY AGAIN</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
