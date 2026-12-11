@@ -1616,6 +1616,106 @@ html[data-theme="paper"] .kbd-key.pressed { color: #111318; }
 }
 
 /* =========================================================================
+   CERTIFICATE — SUPPORT & FEEDBACK FOOTER
+   Screen-only chrome below the buttons: never baked into the 1200x675 PNG.
+   ========================================================================= */
+.cert-support-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.cert-support-links {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.cert-support-link {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: var(--cyan);
+  text-decoration: none;
+  white-space: nowrap;
+  align-self: flex-start;
+}
+.cert-support-link:hover { text-decoration: underline; }
+.cert-support-link.secondary { color: var(--violet); }
+
+.cert-donate {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.cert-donate-qr {
+  width: 76px;
+  height: 76px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: #FFFFFF;
+  object-fit: cover;
+}
+
+.cert-donate-info {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cert-donate-label {
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  color: var(--muted);
+}
+
+.cert-donate-address {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-all;
+  line-height: 1.4;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.cert-copy-btn {
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--cyan);
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+  transition: border-color 0.12s, transform 0.08s;
+}
+.cert-copy-btn:active { transform: scale(0.94); }
+.cert-copy-btn:hover { border-color: var(--cyan); }
+
+/* =========================================================================
    RESPONSIVE — DESKTOP + MOBILE (390×844 SAFE)
    ========================================================================= */
 @media (max-width: 680px), (max-height: 680px) {
@@ -1651,6 +1751,11 @@ html[data-theme="paper"] .kbd-key.pressed { color: #111318; }
 @media (max-width: 520px) {
   .mode-grid { grid-template-columns: 1fr; }
   .mode-card { min-height: 0; }
+
+  /* Certificate support footer stacks: links on top, donation card below. */
+  .cert-support-bar { flex-direction: column; align-items: stretch; }
+  .cert-support-link { align-self: flex-start; }
+  .cert-donate { align-self: flex-start; }
 
   /* Two neat rows on narrow screens — never mid-word clipping.
      Row 1: brand + mode badge (full width, fully readable).

@@ -2,6 +2,9 @@ node_modules/
 dist/
 playwright-report/
 test-results/
+trailer/raw/
 .env
 .DS_Store
 *.log
+
+trailer/*.mp4

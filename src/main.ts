@@ -98,7 +98,7 @@ const els = {
   btnResetCheckpoint: $in<HTMLElement>('btnResetCheckpoint'),
   twRu: $in<HTMLElement>('twRu'),
   twEn: $in<HTMLElement>('twEn'),
-  btnLaunchMission: $in<HTMLElement>('btnLaunchMission'),
+  btnLaunchMission: $in<HTMLButtonElement>('btnLaunchMission'),
   preKbdToggle: $in<HTMLElement>('preKbdToggle'),
   preHeightVal: $in<HTMLElement>('preHeightVal'),
   preMinus: $in<HTMLElement>('preMinus'),
@@ -154,7 +154,9 @@ const els = {
   certMetaSummary: $in<HTMLElement>('certMetaSummary'),
   btnDownloadPng: $in<HTMLElement>('btnDownloadPng'),
   btnCopyX: $in<HTMLElement>('btnCopyX'),
-  btnPlayAgain: $in<HTMLElement>('btnPlayAgain')
+  btnPlayAgain: $in<HTMLElement>('btnPlayAgain'),
+  usdtAddress: $in<HTMLElement>('usdtAddress'),
+  btnCopyUsdt: $in<HTMLElement>('btnCopyUsdt')
 };
 
 // ---------------------------------------------------------------------------
@@ -169,6 +171,8 @@ let decodeReady = false;
 let lastCertDataUrl = '';
 let lastXPostText = '';
 let lastVerifyResult: KeyVerificationResult | null = null;
+let lastVerifiedKey = '';
+let launchingInProgress = false;
 let engine: GameEngine | null = null;
 let kbd: DockedKeyboardController | null = null;
 
@@ -239,6 +243,8 @@ function chipClassForStatus(status: string): string {
     case 'invalid-key':
     case 'forbidden':
       return 'invalid error';
+    case 'unverified':
+      return 'warn';
     case 'offline':
     case 'error':
       return 'warn';
@@ -277,6 +283,26 @@ function applyVerifyResultToChips(
   }
 }
 
+/** Both hangar + settings chips reflect the same credential state. */
+function setDemoKeyChips(): void {
+  setChip(els.chipSnapStatus, 'SNAP: DEMO', 'demo');
+  setChip(els.chipSavantStatus, 'SAVANT: DEMO', 'demo');
+  setChip(els.settingsSnapChip, 'SNAP: DEMO', 'demo');
+  setChip(els.settingsSavantChip, 'SAVANT: DEMO', 'demo');
+}
+
+function setUnverifiedKeyChips(): void {
+  setChip(els.chipSnapStatus, 'SNAP: UNVERIFIED', 'unverified');
+  setChip(els.chipSavantStatus, 'SAVANT: UNVERIFIED', 'unverified');
+  setChip(els.settingsSnapChip, 'SNAP: UNVERIFIED', 'unverified');
+  setChip(els.settingsSavantChip, 'SAVANT: UNVERIFIED', 'unverified');
+}
+
+function mirrorVerifyChips(res: KeyVerificationResult): void {
+  applyVerifyResultToChips(res, els.chipSnapStatus, els.chipSavantStatus);
+  applyVerifyResultToChips(res, els.settingsSnapChip, els.settingsSavantChip);
+}
+
 // ---------------------------------------------------------------------------
 // API key verification (shared by hangar + settings)
 // ---------------------------------------------------------------------------
@@ -297,6 +323,7 @@ async function runVerify(opts: {
   opts.statusMsg.className = 'status-line';
   const res = await verifySubQKey(key);
   lastVerifyResult = res;
+  if (res.ok) lastVerifiedKey = key;
   setApiKey(key);
   opts.statusMsg.textContent = res.message;
   opts.statusMsg.className = `status-line ${res.ok ? 'live' : res.status === 'early-access' ? 'warn' : 'error'}`;
@@ -340,7 +367,102 @@ function refreshCheckpointBanner(): void {
 // Launch flow
 // ---------------------------------------------------------------------------
 
-function tryLaunch(lang?: Lang): void {
+interface LaunchCredentials {
+  key: string;
+  snapAvailable: boolean;
+  savantAvailable: boolean;
+}
+
+/**
+ * Resolves the SubQ credentials to launch with:
+ *  - empty key            -> clean OFFLINE DEMO, zero network calls;
+ *  - already-verified key -> instant launch, no re-check;
+ *  - unverified key       -> automatic GET /v1/models verification.
+ *    `offline` (network unreachable) degrades to OFFLINE DEMO; `invalid-key`,
+ *    `early-access` and `error` BLOCK the launch so the pilot can fix or
+ *    clear the key. Returns null when the launch is blocked.
+ */
+async function ensureLaunchCredentials(): Promise<LaunchCredentials | null> {
+  const key = els.setupApiKey.value.trim();
+  const launchBtn = els.btnLaunchMission;
+  const prevLabel = launchBtn.textContent;
+
+  if (key.length === 0) {
+    setApiKey('');
+    lastVerifiedKey = '';
+    lastVerifyResult = null;
+    setDemoKeyChips();
+    els.keyStatusMsg.textContent = 'OPTIONAL · OFFLINE DEMO';
+    els.keyStatusMsg.className = 'status-line';
+    els.settingsKeyMsg.textContent = 'OPTIONAL · OFFLINE DEMO';
+    els.settingsKeyMsg.className = 'status-line';
+    return { key: '', snapAvailable: false, savantAvailable: false };
+  }
+
+  if (key === lastVerifiedKey && lastVerifyResult?.ok) {
+    setApiKey(key);
+    mirrorVerifyChips(lastVerifyResult);
+    return {
+      key,
+      snapAvailable: lastVerifyResult.snapAvailable,
+      savantAvailable: lastVerifyResult.savantAvailable
+    };
+  }
+
+  launchBtn.textContent = 'VERIFYING KEY...';
+  launchBtn.disabled = true;
+  els.keyStatusMsg.textContent = 'VERIFYING KEY...';
+  els.keyStatusMsg.className = 'status-line';
+  try {
+    const res = await verifySubQKey(key);
+    lastVerifyResult = res;
+    mirrorVerifyChips(res);
+
+    if (res.ok) {
+      lastVerifiedKey = key;
+      setApiKey(key);
+      els.keyStatusMsg.textContent = res.message;
+      els.keyStatusMsg.className = 'status-line live';
+      els.settingsKeyMsg.textContent = res.message;
+      els.settingsKeyMsg.className = 'status-line live';
+      return { key, snapAvailable: res.snapAvailable, savantAvailable: res.savantAvailable };
+    }
+
+    if (res.status === 'offline') {
+      setApiKey('');
+      lastVerifiedKey = '';
+      lastVerifyResult = null;
+      setDemoKeyChips();
+      const msg = 'SubQ API unreachable — launching in OFFLINE DEMO';
+      els.keyStatusMsg.textContent = msg;
+      els.keyStatusMsg.className = 'status-line warn';
+      els.settingsKeyMsg.textContent = msg;
+      els.settingsKeyMsg.className = 'status-line warn';
+      toast(msg);
+      return { key: '', snapAvailable: false, savantAvailable: false };
+    }
+
+    // invalid-key / early-access / error — never launch with a broken key.
+    const code =
+      res.status === 'invalid-key'
+        ? `INVALID KEY (${res.httpStatus ?? 401})`
+        : res.status === 'early-access'
+          ? `EARLY ACCESS (${res.httpStatus ?? 'LOCKED'})`
+          : `KEY CHECK FAILED (HTTP ${res.httpStatus ?? 'ERR'})`;
+    els.keyStatusMsg.textContent = `${code} — fix your key or click CLEAR to play Offline Demo`;
+    els.keyStatusMsg.className = 'status-line error';
+    els.settingsKeyMsg.textContent = res.message;
+    els.settingsKeyMsg.className = 'status-line error';
+    els.setupApiKey.focus();
+    return null;
+  } finally {
+    launchBtn.textContent = prevLabel;
+    launchBtn.disabled = false;
+  }
+}
+
+async function tryLaunch(lang?: Lang): Promise<void> {
+  if (launchingInProgress) return;
   if (lang) selectedLang = lang;
   const check = validateNickname(els.setupNickname.value);
   if (!check.ok) {
@@ -349,26 +471,30 @@ function tryLaunch(lang?: Lang): void {
     return;
   }
   els.nickError.textContent = '';
-  setNickname(check.nick);
-  setGameMode(selectedMode);
+  launchingInProgress = true;
+  try {
+    const creds = await ensureLaunchCredentials();
+    if (!creds) return;
 
-  engine?.setGameMode(selectedMode);
-  engine?.setNickname(check.nick);
-  engine?.setLang(selectedLang);
-  engine?.setKeyboardMode(kbd?.getMode() ?? 'native');
-  engine?.setTheme(currentTheme);
-  engine?.setSubQCredentials(
-    getApiKey(),
-    lastVerifyResult?.snapAvailable ?? false,
-    lastVerifyResult?.savantAvailable ?? false
-  );
-  hideHarnessBanner();
+    setNickname(check.nick);
+    setGameMode(selectedMode);
 
-  hideOverlay(els.prestartOverlay);
-  hideOverlay(els.gameOverOverlay);
-  hideOverlay(els.callsignOverlay);
-  hideOverlay(els.certOverlay);
-  engine?.launch();
+    engine?.setGameMode(selectedMode);
+    engine?.setNickname(check.nick);
+    engine?.setLang(selectedLang);
+    engine?.setKeyboardMode(kbd?.getMode() ?? 'native');
+    engine?.setTheme(currentTheme);
+    engine?.setSubQCredentials(creds.key, creds.snapAvailable, creds.savantAvailable);
+    hideHarnessBanner();
+
+    hideOverlay(els.prestartOverlay);
+    hideOverlay(els.gameOverOverlay);
+    hideOverlay(els.callsignOverlay);
+    hideOverlay(els.certOverlay);
+    engine?.launch();
+  } finally {
+    launchingInProgress = false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -473,12 +599,11 @@ function downloadDataUrl(url: string, filename: string): void {
   a.remove();
 }
 
-async function copyXPost(): Promise<void> {
-  const text = lastXPostText;
+async function copyTextToClipboard(text: string, okMsg: string): Promise<void> {
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text);
-      toast('X POST COPIED TO CLIPBOARD!');
+      toast(okMsg);
       return;
     }
   } catch {
@@ -490,11 +615,15 @@ async function copyXPost(): Promise<void> {
   ta.select();
   try {
     document.execCommand('copy');
-    toast('X POST COPIED TO CLIPBOARD!');
+    toast(okMsg);
   } catch {
     toast('COPY FAILED — SELECT MANUALLY');
   }
   ta.remove();
+}
+
+async function copyXPost(): Promise<void> {
+  await copyTextToClipboard(lastXPostText, 'X POST COPIED TO CLIPBOARD!');
 }
 
 // ---------------------------------------------------------------------------
@@ -690,7 +819,7 @@ function openSettings(): void {
   setTimeout(() => els.settingsNickname.focus(), 30);
 }
 
-function closeSettings(): void {
+async function closeSettings(): Promise<void> {
   // Persist nickname + key edits.
   const nick = els.settingsNickname.value.trim();
   if (nick) {
@@ -703,22 +832,42 @@ function closeSettings(): void {
     }
   }
   const key = els.settingsApiKey.value.trim();
-  if (key !== getApiKey()) {
-    setApiKey(key);
+  setApiKey(key);
+  els.setupApiKey.value = key;
+  if (key.length === 0) {
+    // Empty key -> clean OFFLINE DEMO, no network calls.
+    lastVerifiedKey = '';
+    lastVerifyResult = null;
+    setDemoKeyChips();
+    els.keyStatusMsg.textContent = 'OPTIONAL · OFFLINE DEMO';
+    els.keyStatusMsg.className = 'status-line';
+    els.settingsKeyMsg.textContent = 'OPTIONAL · OFFLINE DEMO';
+    els.settingsKeyMsg.className = 'status-line';
+    engine?.setSubQCredentials('', false, false);
+  } else if (key === lastVerifiedKey && lastVerifyResult?.ok) {
+    mirrorVerifyChips(lastVerifyResult);
     engine?.setSubQCredentials(
       key,
-      lastVerifyResult?.snapAvailable ?? false,
-      lastVerifyResult?.savantAvailable ?? false
+      lastVerifyResult.snapAvailable,
+      lastVerifyResult.savantAvailable
     );
-    applyVerifyResultToChips(
-      lastVerifyResult ?? {
-        ok: false, status: 'offline', httpStatus: null,
-        snapAvailable: false, savantAvailable: false, models: [],
-        message: key ? 'KEY SAVED — VERIFY TO ENABLE LIVE MODE' : 'OPTIONAL · OFFLINE DEMO',
-        latencyMs: 0
-      },
-      els.chipSnapStatus,
-      els.chipSavantStatus
+  } else {
+    // Non-empty unverified key -> auto-verify before closing.
+    els.settingsKeyMsg.textContent = 'VERIFYING KEY...';
+    els.settingsKeyMsg.className = 'status-line';
+    const res = await verifySubQKey(key);
+    lastVerifyResult = res;
+    if (res.ok) lastVerifiedKey = key;
+    mirrorVerifyChips(res);
+    const cls = `status-line ${res.ok ? 'live' : res.status === 'early-access' ? 'warn' : 'error'}`;
+    els.settingsKeyMsg.textContent = res.message;
+    els.settingsKeyMsg.className = cls;
+    els.keyStatusMsg.textContent = res.message;
+    els.keyStatusMsg.className = cls;
+    engine?.setSubQCredentials(
+      res.ok ? key : '',
+      res.ok ? res.snapAvailable : false,
+      res.ok ? res.savantAvailable : false
     );
   }
   hideOverlay(els.settingsOverlay);
@@ -906,6 +1055,32 @@ function boot(): void {
   bindKeyVis(els.setupApiKey, els.btnToggleKeyVis);
   bindKeyVis(els.settingsApiKey, els.btnSettingsToggleVis);
 
+  // Editing either key field invalidates the cached verification result —
+  // the next launch re-verifies (or falls back to OFFLINE DEMO).
+  const bindKeyInvalidation = (input: HTMLInputElement) => {
+    input.addEventListener('input', () => {
+      const v = input.value.trim();
+      if (v === lastVerifiedKey && lastVerifyResult?.ok) return;
+      lastVerifyResult = null;
+      if (v) {
+        setUnverifiedKeyChips();
+        els.keyStatusMsg.textContent = 'UNVERIFIED — WILL CHECK ON LAUNCH';
+        els.keyStatusMsg.className = 'status-line warn';
+        els.settingsKeyMsg.textContent = 'UNVERIFIED — WILL CHECK ON LAUNCH';
+        els.settingsKeyMsg.className = 'status-line warn';
+      } else {
+        lastVerifiedKey = '';
+        setDemoKeyChips();
+        els.keyStatusMsg.textContent = 'OPTIONAL · OFFLINE DEMO';
+        els.keyStatusMsg.className = 'status-line';
+        els.settingsKeyMsg.textContent = 'OPTIONAL · OFFLINE DEMO';
+        els.settingsKeyMsg.className = 'status-line';
+      }
+    });
+  };
+  bindKeyInvalidation(els.setupApiKey);
+  bindKeyInvalidation(els.settingsApiKey);
+
   // Verify / clear (hangar)
   els.btnVerifyKey.addEventListener('click', () =>
     runVerify({
@@ -918,6 +1093,7 @@ function boot(): void {
   els.btnClearKey.addEventListener('click', () => {
     els.setupApiKey.value = '';
     clearApiKey();
+    lastVerifiedKey = '';
     lastVerifyResult = null;
     els.keyStatusMsg.textContent = 'OPTIONAL · OFFLINE DEMO';
     els.keyStatusMsg.className = 'status-line';
@@ -938,6 +1114,7 @@ function boot(): void {
   els.btnSettingsClear.addEventListener('click', () => {
     els.settingsApiKey.value = '';
     clearApiKey();
+    lastVerifiedKey = '';
     lastVerifyResult = null;
     els.settingsKeyMsg.textContent = 'OPTIONAL · OFFLINE DEMO';
     els.settingsKeyMsg.className = 'status-line';
@@ -946,22 +1123,37 @@ function boot(): void {
     engine?.setSubQCredentials('', false);
   });
 
-  // Checkpoint buttons
+  // Checkpoint buttons — resume goes through the same nickname validation +
+  // auto key verification as a fresh launch.
   els.btnResumeCheckpoint.addEventListener('click', () => {
-    if (!engine) return;
-    engine.setGameMode('true4m');
-    selectedMode = 'true4m';
-    setGameMode('true4m');
-    refreshModeCards();
-    const nick = validateNickname(els.setupNickname.value);
-    if (nick.ok) {
-      setNickname(nick.nick);
-      engine.setNickname(nick.nick);
-    }
-    hideOverlay(els.prestartOverlay);
-    if (!engine.resumeFromCheckpoint()) {
-      engine.launch();
-    }
+    void (async () => {
+      if (!engine || launchingInProgress) return;
+      const check = validateNickname(els.setupNickname.value);
+      if (!check.ok) {
+        els.nickError.textContent = check.error;
+        els.setupNickname.focus();
+        return;
+      }
+      els.nickError.textContent = '';
+      launchingInProgress = true;
+      try {
+        const creds = await ensureLaunchCredentials();
+        if (!creds) return;
+        engine.setGameMode('true4m');
+        selectedMode = 'true4m';
+        setGameMode('true4m');
+        refreshModeCards();
+        setNickname(check.nick);
+        engine.setNickname(check.nick);
+        engine.setSubQCredentials(creds.key, creds.snapAvailable, creds.savantAvailable);
+        hideOverlay(els.prestartOverlay);
+        if (!engine.resumeFromCheckpoint()) {
+          engine.launch();
+        }
+      } finally {
+        launchingInProgress = false;
+      }
+    })();
   });
   els.btnResetCheckpoint.addEventListener('click', () => {
     clearCheckpoint();
@@ -998,9 +1190,11 @@ function boot(): void {
 
   // ---- HUD toggles ----
   els.btnPilotSettings.addEventListener('click', openSettings);
-  els.btnSettingsClose.addEventListener('click', closeSettings);
+  els.btnSettingsClose.addEventListener('click', () => {
+    void closeSettings();
+  });
   els.settingsOverlay.addEventListener('click', (e) => {
-    if (e.target === els.settingsOverlay) closeSettings();
+    if (e.target === els.settingsOverlay) void closeSettings();
   });
 
   els.btnOst.addEventListener('click', () => {
@@ -1069,6 +1263,10 @@ function boot(): void {
   els.btnCopyX.addEventListener('click', () => {
     void copyXPost();
   });
+  els.btnCopyUsdt.addEventListener('click', () => {
+    const addr = els.usdtAddress.textContent?.trim() ?? '';
+    if (addr) void copyTextToClipboard(addr, 'USDT TRC20 ADDRESS COPIED!');
+  });
   els.btnPlayAgain.addEventListener('click', () => {
     hideOverlay(els.certOverlay);
     engine?.returnToPrestart();
@@ -1086,7 +1284,7 @@ function boot(): void {
       }
     }
     if (e.key === 'Escape') {
-      if (els.settingsOverlay.classList.contains('active')) closeSettings();
+      if (els.settingsOverlay.classList.contains('active')) void closeSettings();
       else if (els.kbdHeightPopover.classList.contains('open')) {
         els.kbdHeightPopover.classList.remove('open');
       }

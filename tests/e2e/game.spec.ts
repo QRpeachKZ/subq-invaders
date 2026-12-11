@@ -265,12 +265,18 @@ async function mockSubqApi(page: Page, opts: MockSubqOptions = {}): Promise<{
   snapRequests: Record<string, unknown>[];
   savantRequests: Record<string, unknown>[];
   harnessRequests: Record<string, unknown>[];
+  modelsRequests: Record<string, unknown>[];
 }> {
   const snapRequests: Record<string, unknown>[] = [];
   const savantRequests: Record<string, unknown>[] = [];
   const harnessRequests: Record<string, unknown>[] = [];
+  const modelsRequests: Record<string, unknown>[] = [];
 
   await page.route('**/v1/models', (route: Route) => {
+    modelsRequests.push({
+      url: route.request().url(),
+      authorization: route.request().headers()['authorization'] ?? ''
+    });
     const status = opts.modelsStatus ?? 200;
     const body =
       opts.modelsBody ??
@@ -383,7 +389,7 @@ async function mockSubqApi(page: Page, opts: MockSubqOptions = {}): Promise<{
     });
   });
 
-  return { snapRequests, savantRequests, harnessRequests };
+  return { snapRequests, savantRequests, harnessRequests, modelsRequests };
 }
 
 async function verifyKeyInHangar(page: Page, key = 'subq_test_valid_key'): Promise<void> {
@@ -1331,6 +1337,110 @@ test.describe('Stage 4 — E2E', () => {
     expect(x0).not.toBeNull();
     expect(x1).not.toBeNull();
     expect(Math.abs((x1 ?? 0) - (x0 ?? 0))).toBeGreaterThan(4);
+
+    expect(errors).toEqual([]);
+  });
+
+  test('11. Auto key verify on launch + certificate support footer stays out of PNG', async ({
+    page,
+    context
+  }) => {
+    const errors = watchPage(page);
+    // Mutable opts: the /v1/models route reads modelsStatus per-request, so
+    // flipping it to 401 simulates a revoked key without re-routing.
+    const apiOpts: MockSubqOptions = {};
+    const mocks = await mockSubqApi(page, apiOpts);
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: BASE });
+
+    // --- 1) Unverified valid key: LAUNCH auto-triggers GET /v1/models ---
+    await gotoHangar(page);
+    await setNickname(page, 'AUTOVER');
+    await page.fill('#setupApiKey', 'subq_auto_key');
+    // Chips flip to UNVERIFIED on edit; no manual VERIFY KEY click.
+    await expect(page.locator('#chipSnapStatus')).toContainText('UNVERIFIED');
+    await page.click('#btnLaunchMission');
+    await waitForMode(page, 'playing');
+    expect(mocks.modelsRequests.length, 'launch must auto-verify via /v1/models').toBe(1);
+    expect(mocks.modelsRequests[0].authorization).toContain('subq_auto_key');
+    expect((await state(page)).hasApiKey).toBe(true);
+    expect((await state(page)).subqLive).toBe(true);
+
+    // --- 2) Persisted key + API now 401: launch is BLOCKED with clear error ---
+    await page.reload();
+    await expect(page.locator('#prestartOverlay')).toBeVisible();
+    apiOpts.modelsStatus = 401;
+    await setNickname(page, 'AUTOVER');
+    const modelsBefore = mocks.modelsRequests.length;
+    await page.fill('#setupApiKey', 'subq_revoked_key');
+    await page.click('#btnLaunchMission');
+    await expect(page.locator('#keyStatusMsg')).toContainText('INVALID KEY', { timeout: 10_000 });
+    await expect(page.locator('#keyStatusMsg')).toContainText('Offline Demo');
+    await expect(page.locator('#setupApiKey')).toBeFocused();
+    await expect(page.locator('#prestartOverlay')).toBeVisible();
+    expect(mocks.modelsRequests.length, 'blocked launch still attempted one verify').toBe(
+      modelsBefore + 1
+    );
+
+    // Launch button label restored after the failed verify.
+    await expect(page.locator('#btnLaunchMission')).toHaveText('LAUNCH MISSION');
+
+    // --- Clearing the key launches immediately in OFFLINE DEMO ---
+    await page.click('#btnClearKey');
+    const modelsBeforeOffline = mocks.modelsRequests.length;
+    await page.click('#btnLaunchMission');
+    await waitForMode(page, 'playing');
+    expect(mocks.modelsRequests.length, 'offline demo must make ZERO /v1/models calls').toBe(
+      modelsBeforeOffline
+    );
+    const sOffline = await state(page);
+    expect(sOffline.hasApiKey).toBe(false);
+    expect(sOffline.subqLive).toBe(false);
+
+    // --- 3) Certificate overlay: support footer present, PNG stays clean ---
+    await page.evaluate(() => window.__SUBQ_DEBUG__?.triggerVictory());
+    await expect(page.locator('#callsignOverlay')).toHaveClass(/active/, { timeout: 10_000 });
+    await expect(page.locator('#btnPrintCert')).toBeEnabled({ timeout: 30_000 });
+    await page.click('#btnPrintCert');
+    await expect(page.locator('#certOverlay')).toHaveClass(/active/, { timeout: 10_000 });
+
+    await expect(page.locator('#linkPatreon')).toHaveAttribute(
+      'href',
+      'https://www.patreon.com/cw/QRpeach'
+    );
+    await expect(page.locator('#linkPatreon')).toHaveAttribute('target', '_blank');
+    await expect(page.locator('#linkPatreon')).toHaveAttribute('rel', /noopener/);
+    await expect(page.locator('#linkGithubIssues')).toHaveAttribute(
+      'href',
+      'https://github.com/QRpeachKZ/subq-invaders/issues/new'
+    );
+    await expect(page.locator('#usdtAddress')).toHaveText('TMcJBSkYdr4EvULdnBoKuMKFcoCY2pk6Cw');
+
+    const qr = page.locator('#certSupportBar img');
+    await expect(qr).toBeVisible();
+    await expect
+      .poll(async () => qr.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0), {
+        timeout: 10_000
+      })
+      .toBe(true);
+
+    await page.click('#btnCopyUsdt');
+    await expect(page.locator('#arcadeToast')).toContainText('USDT TRC20 ADDRESS COPIED', {
+      timeout: 5_000
+    });
+
+    // The certificate PNG itself is still exactly 1200x675 — parse the IHDR
+    // straight out of the data URL that DOWNLOAD PNG would save.
+    const img = page.locator('#certPreviewImg');
+    await expect
+      .poll(async () => img.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0), {
+        timeout: 10_000
+      })
+      .toBe(true);
+    const dataUrl = await img.evaluate((el: HTMLImageElement) => el.src);
+    expect(dataUrl.startsWith('data:image/png')).toBeTruthy();
+    const png = Buffer.from(dataUrl.split(',')[1], 'base64');
+    expect(png.readUInt32BE(16), 'PNG IHDR width').toBe(1200);
+    expect(png.readUInt32BE(20), 'PNG IHDR height').toBe(675);
 
     expect(errors).toEqual([]);
   });
