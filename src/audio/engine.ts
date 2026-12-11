@@ -2,9 +2,11 @@
 // The engine is deliberately headless-safe: constructing or calling it in an
 // environment without AudioContext is a no-op rather than an exception.
 import { RANKS } from '../game/constants';
+import type { BossId } from '../game/types';
 
 type AudioContextCtor = new () => AudioContext;
 type AudioNodeLike = AudioNode & { stop?: (when?: number) => void };
+export type ActiveTrack = 'waves' | 'sol' | 'opus' | 'subq';
 
 export interface AudioEngine {
   startOST(): void;
@@ -12,11 +14,15 @@ export interface AudioEngine {
   toggleOST(): boolean;
   setRank(index: number): void;
   setBossMode(on: boolean): void;
+  setBossTrack(bossId: BossId | null): void;
+  getActiveTrack(): ActiveTrack;
   setOstDuck(duck: boolean): void;
   playWarpOutroAudio(): void;
   stopWarpOutroAudio(): void;
   getEq(): readonly number[];
-  keyTick(length?: number): void;
+  keyTick(length?: number, isCaps?: boolean): void;
+  wordFire(length?: number, isCaps?: boolean, isSpecial?: boolean): void;
+  multiKill(count?: number): void;
   launch(): void;
   bossIntro(): void;
   arm(): void;
@@ -28,17 +34,24 @@ export interface AudioEngine {
   counterBeam(): void;
   explosion(big?: boolean): void;
   error413(): void;
+  beam(): void;
+  vortex(): void;
   lightning(): void;
   cryo(): void;
   finisher(): void;
   jam(): void;
   breach(): void;
   upgrade(): void;
+  harnessSend(): void;
+  harnessSpawn(): void;
   destroy(): void;
   readonly available: boolean;
   readonly running: boolean;
   readonly ostOn: boolean;
 }
+
+// Pentatonic ladder used by typing ticks and multi-kill arpeggios.
+const PENTA = [523.25, 587.33, 659.25, 783.99, 880, 1046.5]; // C5 D5 E5 G5 A5 C6
 
 class SynthwaveAudioEngine implements AudioEngine {
   private actx: AudioContext | null = null;
@@ -51,6 +64,7 @@ class SynthwaveAudioEngine implements AudioEngine {
   private nextNoteTime = 0;
   private currentRankIdx = 0;
   private bossIntensity = false;
+  private activeTrack: ActiveTrack = 'waves';
   private schedulerId: ReturnType<typeof setInterval> | null = null;
   private outroNodes: AudioNodeLike[] = [];
   private outroTimers: ReturnType<typeof setTimeout>[] = [];
@@ -89,7 +103,22 @@ class SynthwaveAudioEngine implements AudioEngine {
         this.actx = new Ctx();
         this.masterGain = this.actx.createGain();
         this.masterGain.gain.value = 0.55;
-        this.masterGain.connect(this.actx.destination);
+        // Master bus compressor keeps stacked boss layers from clipping.
+        const comp =
+          typeof this.actx.createDynamicsCompressor === 'function'
+            ? this.actx.createDynamicsCompressor()
+            : null;
+        if (comp) {
+          comp.threshold.value = -14;
+          comp.knee.value = 22;
+          comp.ratio.value = 9;
+          comp.attack.value = 0.003;
+          comp.release.value = 0.24;
+          this.masterGain.connect(comp);
+          comp.connect(this.actx.destination);
+        } else {
+          this.masterGain.connect(this.actx.destination);
+        }
         this.ostGain = this.actx.createGain();
         this.ostGain.gain.value = this.ostEnabled ? 0.36 : 0;
         this.ostGain.connect(this.masterGain);
@@ -111,7 +140,8 @@ class SynthwaveAudioEngine implements AudioEngine {
     vol: number,
     slideTo: number | null = null,
     dest: AudioNode | null = null,
-    when: number | null = null
+    when: number | null = null,
+    detune = 0
   ): void {
     if (!this.ensure() || !this.actx || !this.masterGain) return;
     try {
@@ -120,6 +150,7 @@ class SynthwaveAudioEngine implements AudioEngine {
       const g = this.actx.createGain();
       osc.type = type;
       osc.frequency.setValueAtTime(Math.max(1, freq), t);
+      if (detune) osc.detune.value = detune;
       if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t + dur);
       g.gain.setValueAtTime(0.0001, t);
       g.gain.linearRampToValueAtTime(Math.max(0.0002, vol), t + 0.008);
@@ -136,9 +167,10 @@ class SynthwaveAudioEngine implements AudioEngine {
   private noise(
     dur: number,
     vol: number,
-    highpass = 1200,
+    freq = 1200,
     dest: AudioNode | null = null,
-    when: number | null = null
+    when: number | null = null,
+    filterType: BiquadFilterType = 'highpass'
   ): void {
     if (!this.ensure() || !this.actx || !this.masterGain) return;
     try {
@@ -150,8 +182,9 @@ class SynthwaveAudioEngine implements AudioEngine {
       const src = this.actx.createBufferSource();
       src.buffer = buf;
       const flt = this.actx.createBiquadFilter();
-      flt.type = 'highpass';
-      flt.frequency.value = highpass;
+      flt.type = filterType;
+      flt.frequency.value = freq;
+      if (filterType === 'bandpass') flt.Q.value = 1.1;
       const g = this.actx.createGain();
       g.gain.setValueAtTime(vol, t);
       g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
@@ -167,6 +200,110 @@ class SynthwaveAudioEngine implements AudioEngine {
 
   private effectiveRank(): number {
     return this.bossIntensity ? Math.max(this.currentRankIdx, 3) : this.currentRankIdx;
+  }
+
+  // -------------------------------------------------------------------------
+  // Boss music tracks
+  // -------------------------------------------------------------------------
+
+  /**
+   * sol  — GPT 6.2 Sol: 136 BPM Solar Industrial Synth-Rock.
+   *        E Phrygian dominant bass riff, stacked saw chords, heavy
+   *        kick + snare, fiery brass-like lead.
+   * opus — Opus 5.5: 142 BPM Abyssal Darkwave.
+   *        D minor octave-jumping sub-bass, polymetric 16th tentacle
+   *        arpeggio, acidic resonant square lead, crisp hats.
+   * subq — SubQ Singularity: 152 BPM Hyper-Trance Finale.
+   *        C# minor double-time bass + kick, shimmering multi-octave
+   *        prism arpeggios, epic detuned supersaw lead chords.
+   */
+  private scheduleTrackStep(step: number, t: number, track: 'sol' | 'opus' | 'subq'): void {
+    if (!this.actx || !this.ostGain) return;
+    const s16 = 60 / this.trackBpm(track) / 4;
+
+    if (track === 'sol') {
+      // E Phrygian dominant riff: E F G A Bb B colour over E.
+      const riff = [82.41, 82.41, 87.31, 103.83, 110, 123.47, 110, 103.83];
+      this.tone(riff[step % 8], 'sawtooth', s16 * 0.9, 0.22, null, this.ostGain, t);
+      this.tone(riff[step % 8] / 2, 'square', s16 * 0.9, 0.1, null, this.ostGain, t);
+      // Stacked saw chords on the downbeat of each bar.
+      if (step % 8 === 0) {
+        const roots = [82.41, 87.31, 103.83, 110];
+        roots.forEach((f, i) => {
+          this.tone(f, 'sawtooth', s16 * 7, 0.05, null, this.ostGain, t, i % 2 ? 9 : -9);
+          this.tone(f * 2, 'sawtooth', s16 * 7, 0.03, null, this.ostGain, t, i % 2 ? -9 : 9);
+        });
+      }
+      // Heavy kick four-on-the-floor + snare on 2 & 4.
+      if (step % 4 === 0) this.tone(150, 'sine', 0.13, 0.44, 38, this.ostGain, t);
+      if (step % 8 === 4) {
+        this.noise(0.13, 0.2, 900, this.ostGain, t);
+        this.tone(190, 'triangle', 0.07, 0.16, 80, this.ostGain, t);
+      }
+      if (step % 2 === 1) this.noise(0.03, 0.06, 7500, this.ostGain, t);
+      // Fiery brass lead — saw + triangle stack.
+      const brass = [329.63, 0, 392, 0, 493.88, 440, 392, 329.63];
+      const bf = brass[Math.floor(step / 2) % 8];
+      if (bf > 0 && step % 2 === 0) {
+        this.tone(bf, 'sawtooth', s16 * 1.8, 0.075, null, this.ostGain, t);
+        this.tone(bf, 'triangle', s16 * 1.8, 0.06, null, this.ostGain, t, 6);
+      }
+      this.eqLevels = [0.95, 1, 0.8, 0.9];
+      return;
+    }
+
+    if (track === 'opus') {
+      // D minor octave-jumping sub-bass.
+      const sub = [73.42, 146.83, 73.42, 146.83, 73.42, 146.83, 146.83, 110];
+      this.tone(sub[step % 8], 'sine', s16 * 0.95, 0.3, null, this.ostGain, t);
+      this.tone(sub[step % 8] / 2, 'sawtooth', s16 * 0.9, 0.07, null, this.ostGain, t);
+      // Hypnotic 16th tentacle arpeggio (D minor, wide span).
+      const tent = [146.83, 174.61, 220, 261.63, 293.66, 329.63, 440, 523.25];
+      this.tone(tent[step % 8], 'square', s16 * 0.7, 0.05, null, this.ostGain, t);
+      // Acidic resonant lead, every other 8th.
+      const acid = [293.66, 0, 349.23, 0, 440, 0, 523.25, 0];
+      const af = acid[Math.floor(step / 2) % 8];
+      if (af > 0 && step % 4 === 0) {
+        this.tone(af, 'square', s16 * 3, 0.06, null, this.ostGain, t, 12);
+        this.tone(af * 1.007, 'square', s16 * 3, 0.04, null, this.ostGain, t, -12);
+      }
+      // Crisp hi-hat 16th drive.
+      if (step % 2 === 1) this.noise(0.028, 0.05, 8500, this.ostGain, t);
+      this.noise(0.02, 0.03, 11000, this.ostGain, t + s16 * 0.5);
+      if (step % 4 === 0) this.tone(140, 'sine', 0.12, 0.34, 36, this.ostGain, t);
+      if (step % 8 === 4) this.noise(0.11, 0.14, 1000, this.ostGain, t);
+      this.eqLevels = [1, 0.7, 0.95, 0.85];
+      return;
+    }
+
+    // subq — C# minor hyper-trance finale.
+    const bass = [138.59, 138.59, 164.81, 138.59, 207.65, 164.81, 138.59, 233.08];
+    this.tone(bass[step % 8], 'sawtooth', s16 * 0.85, 0.2, null, this.ostGain, t);
+    this.tone(bass[step % 8] / 2, 'square', s16 * 0.85, 0.09, null, this.ostGain, t);
+    // Double-time kick.
+    if (step % 2 === 0) this.tone(160, 'sine', 0.11, 0.4, 42, this.ostGain, t);
+    if (step % 8 === 4) {
+      this.noise(0.12, 0.18, 950, this.ostGain, t);
+      this.tone(200, 'triangle', 0.06, 0.15, 85, this.ostGain, t);
+    }
+    this.noise(0.025, step % 4 === 2 ? 0.07 : 0.04, 7800, this.ostGain, t);
+    // Shimmering multi-octave prism arpeggio.
+    const prism = [277.18, 311.13, 369.99, 415.3, 554.37, 622.25, 739.99, 830.61];
+    this.tone(prism[step % 8], 'triangle', s16 * 0.8, 0.06, null, this.ostGain, t);
+    if (step % 4 === 2) this.tone(prism[(step + 3) % 8] * 2, 'sine', s16, 0.05, null, this.ostGain, t);
+    // Epic detuned supersaw lead chords every bar.
+    if (step % 8 === 0) {
+      const chord = [277.18, 329.63, 415.3, 554.37]; // C# minor add colour
+      chord.forEach((f, i) => {
+        this.tone(f, 'sawtooth', s16 * 7.5, 0.045, null, this.ostGain, t, i % 2 ? 11 : -11);
+        this.tone(f * 1.005, 'sawtooth', s16 * 7.5, 0.035, null, this.ostGain, t, i % 2 ? -11 : 11);
+      });
+    }
+    this.eqLevels = [0.9, 1, 1, 1];
+  }
+
+  private trackBpm(track: 'sol' | 'opus' | 'subq'): number {
+    return track === 'sol' ? 136 : track === 'opus' ? 142 : 152;
   }
 
   private scheduleStep(step: number, t: number): void {
@@ -225,11 +362,15 @@ class SynthwaveAudioEngine implements AudioEngine {
 
   private scheduler = (): void => {
     if (!this.isRunning || !this.actx) return;
-    const r = this.effectiveRank();
-    const bpm = RANKS[r].bpm + (this.bossIntensity ? 6 : 0);
+    const track = this.activeTrack;
+    const bpm =
+      track === 'waves'
+        ? RANKS[this.effectiveRank()].bpm + (this.bossIntensity ? 6 : 0)
+        : this.trackBpm(track);
     const sixteenth = 60 / bpm / 4;
     while (this.nextNoteTime < this.actx.currentTime + 0.12) {
-      this.scheduleStep(this.step, this.nextNoteTime);
+      if (track === 'waves') this.scheduleStep(this.step, this.nextNoteTime);
+      else this.scheduleTrackStep(this.step, this.nextNoteTime, track);
       this.nextNoteTime += sixteenth;
       this.step = (this.step + 1) % 32;
     }
@@ -254,7 +395,23 @@ class SynthwaveAudioEngine implements AudioEngine {
   }
 
   setBossMode(on: boolean): void {
-    this.bossIntensity = Boolean(on);
+    if (on) {
+      // Legacy API: entering boss mode defaults to the Sol theme unless a
+      // specific boss track was already selected via setBossTrack().
+      if (this.activeTrack === 'waves') this.activeTrack = 'sol';
+    } else {
+      this.activeTrack = 'waves';
+    }
+    this.bossIntensity = this.activeTrack !== 'waves';
+  }
+
+  setBossTrack(bossId: BossId | null): void {
+    this.activeTrack = bossId === 'sol' || bossId === 'opus' || bossId === 'subq' ? bossId : 'waves';
+    this.bossIntensity = this.activeTrack !== 'waves';
+  }
+
+  getActiveTrack(): ActiveTrack {
+    return this.activeTrack;
   }
 
   setOstDuck(duck: boolean): void {
@@ -419,52 +576,195 @@ class SynthwaveAudioEngine implements AudioEngine {
     return this.eqLevels;
   }
 
-  keyTick(length = 1): void {
-    this.tone(300 + Math.min(length, 14) * 32, 'triangle', 0.035, 0.055);
+  // -------------------------------------------------------------------------
+  // SFX — punchy, crisp, arcade-juicy
+  // -------------------------------------------------------------------------
+
+  keyTick(length = 1, isCaps = false): void {
+    if (!this.ensure() || !this.actx) return;
+    const n = Math.max(1, Math.min(length, 16));
+    // Pentatonic melodic pluck — pitch climbs with word length so typing
+    // fast feels like playing a melodic instrument.
+    const base = PENTA[n % PENTA.length];
+    const f = isCaps ? base * 2 : base;
+    const vol = isCaps ? 0.09 : 0.065;
+    this.tone(f, 'triangle', 0.07, vol);
+    this.tone(f * 2, 'sine', 0.05, vol * 0.5);
+    // Crisp mechanical click transient.
+    this.noise(0.014, isCaps ? 0.07 : 0.05, 5200);
+    if (isCaps) this.noise(0.02, 0.04, 8000);
+  }
+
+  wordFire(length = 1, isCaps = false, isSpecial = false): void {
+    if (!this.ensure() || !this.actx) return;
+    const power = Math.min(1.6, 0.55 + length * 0.045) * (isCaps ? 1.35 : 1) * (isSpecial ? 1.5 : 1);
+    const t = this.actx.currentTime;
+    // Sub punch.
+    this.tone(170, 'sine', 0.16, 0.3 * power, 48, null, t);
+    // Harmonic laser sweep.
+    this.tone(340 + length * 18, 'sawtooth', 0.2, 0.14 * power, 1400 + length * 40, null, t);
+    this.tone(680 + length * 30, 'square', 0.12, 0.07 * power, 2100, null, t + 0.01);
+    // Shimmer tail.
+    this.noise(0.22, 0.08 * power, 3400, null, t, 'highpass');
+    if (isSpecial) {
+      // Extra sparkle arpeggio for special FX words.
+      [1046.5, 1318.5, 1568].forEach((f, i) =>
+        this.tone(f, 'triangle', 0.14, 0.07 * power, null, null, t + 0.05 + i * 0.045)
+      );
+    }
+  }
+
+  multiKill(count = 2): void {
+    if (!this.ensure() || !this.actx) return;
+    const n = Math.max(2, Math.min(14, Math.floor(count) || 2));
+    const t = this.actx.currentTime;
+    // Exhilarating ascending arpeggio scaled by kill count.
+    for (let i = 0; i < n; i++) {
+      const f = PENTA[Math.min(PENTA.length - 1, i)] * (i >= PENTA.length ? 2 : 1);
+      this.tone(f, 'triangle', 0.12, 0.1, null, null, t + i * 0.045);
+      this.tone(f * 2, 'sine', 0.1, 0.05, null, null, t + i * 0.045);
+    }
+    // Celebration chord on big multi-kills.
+    if (n >= 6) {
+      [523.25, 659.25, 783.99].forEach((f) => this.tone(f, 'sawtooth', 0.3, 0.05, null, null, t + n * 0.045));
+    }
+    this.noise(0.18, 0.06, 5000, null, t, 'highpass');
+  }
+
+  lightning(): void {
+    if (!this.ensure() || !this.actx) return;
+    const t = this.actx.currentTime;
+    // Crackling high-voltage snap.
+    this.noise(0.06, 0.24, 2800, null, t);
+    // Dual FM-style zap arcs.
+    this.tone(1900, 'sawtooth', 0.07, 0.16, 220, null, t);
+    this.tone(2600, 'square', 0.05, 0.1, 340, null, t + 0.035);
+    // Resonant spark noise tail.
+    this.noise(0.2, 0.1, 5200, null, t + 0.05, 'highpass');
+    this.tone(120, 'sine', 0.18, 0.18, 45, null, t);
+  }
+
+  explosion(big = false): void {
+    if (!this.ensure() || !this.actx) return;
+    const t = this.actx.currentTime;
+    // Cinematic deep sub-drop.
+    this.tone(big ? 130 : 120, 'sine', big ? 0.6 : 0.4, big ? 0.5 : 0.36, big ? 24 : 28, null, t);
+    // Mid crunch.
+    this.noise(big ? 0.4 : 0.22, big ? 0.3 : 0.2, 700, null, t, 'lowpass');
+    this.tone(big ? 220 : 180, 'sawtooth', big ? 0.3 : 0.18, 0.16, 40, null, t);
+    // Wide filtered blast tail.
+    this.noise(big ? 0.7 : 0.4, big ? 0.16 : 0.1, big ? 900 : 1400, null, t + 0.05, 'bandpass');
+  }
+
+  cryo(): void {
+    if (!this.ensure() || !this.actx) return;
+    const t = this.actx.currentTime;
+    // Crystalline detuned bell shimmer.
+    [1600, 2400, 3200].forEach((f, i) =>
+      this.tone(f, 'sine', 0.4, 0.09, null, null, t + i * 0.02, i % 2 ? 7 : -7)
+    );
+    // Glassy ice shatter.
+    this.noise(0.28, 0.12, 6800, null, t, 'highpass');
+    this.tone(4800, 'triangle', 0.16, 0.05, 7200, null, t + 0.03);
+  }
+
+  beam(): void {
+    if (!this.ensure() || !this.actx) return;
+    const t = this.actx.currentTime;
+    // Heavy sci-fi railgun discharge.
+    this.tone(180, 'sawtooth', 0.22, 0.22, 60, null, t);
+    this.noise(0.16, 0.2, 2000, null, t, 'bandpass');
+    // Slicing low-mid saw sweep.
+    this.tone(220, 'sawtooth', 0.26, 0.14, 1500, null, t + 0.02);
+    this.tone(440, 'square', 0.2, 0.08, 2400, null, t + 0.03);
+  }
+
+  vortex(): void {
+    if (!this.ensure() || !this.actx) return;
+    const t = this.actx.currentTime;
+    // Gravity-well reverse sweep (pitch rises as space collapses inward).
+    this.tone(70, 'sawtooth', 0.42, 0.2, 640, null, t);
+    this.tone(140, 'sine', 0.42, 0.16, 320, null, t);
+    // Deep implosion thump at the singularity.
+    this.tone(95, 'sine', 0.4, 0.4, 26, null, t + 0.34);
+    this.noise(0.45, 0.14, 500, null, t + 0.3, 'lowpass');
+  }
+
+  harnessSend(): void {
+    if (!this.ensure() || !this.actx) return;
+    const t = this.actx.currentTime;
+    // Futuristic data-uplink telemetry chirps — ascending packet blips.
+    [1244, 1661, 2217, 2959].forEach((f, i) =>
+      this.tone(f, 'square', 0.05, 0.07, null, null, t + i * 0.055)
+    );
+    this.tone(3729, 'sine', 0.09, 0.06, null, null, t + 0.24);
+    this.noise(0.12, 0.03, 6000, null, t, 'highpass');
+  }
+
+  harnessSpawn(): void {
+    if (!this.ensure() || !this.actx) return;
+    const t = this.actx.currentTime;
+    // Opponent wave received — descending-confirm telemetry motif.
+    [987, 740, 554].forEach((f, i) =>
+      this.tone(f, 'triangle', 0.07, 0.09, null, null, t + i * 0.06)
+    );
+    this.tone(1108, 'sine', 0.14, 0.08, null, null, t + 0.2);
+    this.noise(0.1, 0.03, 4500, null, t + 0.18, 'highpass');
   }
 
   launch(): void {
     this.tone(240, 'sawtooth', 0.36, 0.18, 960);
+    this.tone(120, 'sine', 0.4, 0.2, 480);
+    this.noise(0.3, 0.1, 2000, null, null, 'bandpass');
   }
 
   bossIntro(): void {
-    this.tone(110, 'sawtooth', 0.5, 0.18, 55);
-    setTimeout(() => this.tone(165, 'sawtooth', 0.45, 0.16, 75), 320);
+    const t = this.actx?.currentTime ?? 0;
+    this.tone(110, 'sawtooth', 0.5, 0.18, 55, null, t);
+    this.tone(55, 'sine', 0.55, 0.24, 40, null, t);
+    this.noise(0.4, 0.12, 800, null, t + 0.05, 'lowpass');
+    setTimeout(() => {
+      const bt = this.actx?.currentTime ?? 0;
+      this.tone(165, 'sawtooth', 0.45, 0.16, 75, null, bt);
+      this.tone(82.5, 'square', 0.4, 0.12, 55, null, bt);
+    }, 320);
   }
 
   arm(): void {
     this.tone(660, 'triangle', 0.09, 0.12, 990);
+    this.tone(1320, 'sine', 0.07, 0.06, null);
   }
 
   fire(power = 1): void {
     this.tone(520 + power * 90, 'sawtooth', 0.11, 0.11, 180);
+    this.tone(1040 + power * 120, 'square', 0.07, 0.05, 400);
   }
 
   hit(): void {
     this.tone(240, 'square', 0.06, 0.09, 95);
+    this.noise(0.05, 0.07, 3000);
   }
 
   deflect(): void {
     this.tone(920, 'triangle', 0.07, 0.08, 1280);
+    this.tone(1840, 'sine', 0.06, 0.05, 2400);
   }
 
   dodge(): void {
     this.tone(420, 'sine', 0.16, 0.14, 1180);
+    this.noise(0.14, 0.05, 2400, null, null, 'bandpass');
   }
 
   block(): void {
     this.tone(680, 'triangle', 0.14, 0.18, 260);
+    this.tone(340, 'square', 0.1, 0.1, 140);
     this.noise(0.08, 0.14, 2400);
   }
 
   counterBeam(): void {
     this.tone(520, 'sawtooth', 0.28, 0.2, 1480);
     this.tone(880, 'triangle', 0.28, 0.16, 1760);
-  }
-
-  explosion(big = false): void {
-    this.noise(big ? 0.32 : 0.15, big ? 0.26 : 0.14, 300);
-    this.tone(big ? 110 : 160, 'sawtooth', big ? 0.3 : 0.14, 0.18, 32);
+    this.noise(0.24, 0.1, 3200, null, null, 'highpass');
   }
 
   error413(): void {
@@ -473,34 +773,37 @@ class SynthwaveAudioEngine implements AudioEngine {
     this.tone(880, 'square', 0.055, 0.11, 413, this.masterGain, now);
     this.tone(413, 'sawtooth', 0.065, 0.12, 220, this.masterGain, now + 0.055);
     this.tone(640, 'square', 0.045, 0.09, 310, this.masterGain, now + 0.11);
-  }
-
-  lightning(): void {
-    this.tone(1280, 'sawtooth', 0.09, 0.12, 420);
-    this.noise(0.08, 0.12, 3200);
-  }
-
-  cryo(): void {
-    this.tone(1400, 'sine', 0.18, 0.1, 720);
+    this.noise(0.09, 0.05, 4000, this.masterGain, now + 0.11);
   }
 
   finisher(): void {
     const base = this.actx?.currentTime ?? 0;
-    [330, 440, 659.25, 880].forEach((f, i) => this.tone(f, 'triangle', 0.16, 0.09, f * 1.15, null, base + i * 0.03));
+    [330, 440, 659.25, 880].forEach((f, i) => {
+      this.tone(f, 'triangle', 0.16, 0.09, f * 1.15, null, base + i * 0.03);
+      this.tone(f * 2, 'sine', 0.14, 0.05, f * 2.3, null, base + i * 0.03);
+    });
+    this.noise(0.3, 0.08, 4200, null, base + 0.1, 'highpass');
   }
 
   jam(): void {
     this.tone(145, 'sawtooth', 0.16, 0.15, 95);
+    this.tone(72.5, 'square', 0.18, 0.14, 60);
+    this.noise(0.14, 0.09, 1200, null, null, 'bandpass');
   }
 
   breach(): void {
     this.tone(180, 'sawtooth', 0.35, 0.26, 55);
-    this.noise(0.25, 0.22, 400);
+    this.tone(90, 'sine', 0.45, 0.3, 30);
+    this.noise(0.3, 0.22, 400);
+    this.noise(0.4, 0.12, 2400, null, null, 'bandpass');
   }
 
   upgrade(): void {
-    this.tone(523.25, 'triangle', 0.08, 0.11);
-    setTimeout(() => this.tone(783.99, 'triangle', 0.12, 0.12), 65);
+    const t = this.actx?.currentTime ?? 0;
+    this.tone(523.25, 'triangle', 0.08, 0.11, null, null, t);
+    this.tone(783.99, 'triangle', 0.12, 0.12, null, null, t + 0.065);
+    this.tone(1046.5, 'sine', 0.16, 0.08, null, null, t + 0.13);
+    this.noise(0.1, 0.04, 6000, null, t + 0.06, 'highpass');
   }
 
   destroy(): void {
@@ -509,6 +812,8 @@ class SynthwaveAudioEngine implements AudioEngine {
     this.stopWarpOutroAudio();
     if (this.actx && this.actx.state !== 'closed') void this.actx.close().catch(() => undefined);
     this.actx = null;
+    this.masterGain = null;
+    this.ostGain = null;
   }
 }
 

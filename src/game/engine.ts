@@ -27,8 +27,11 @@ import {
   BOSS_MAX_DURATION_SEC
 } from './constants';
 import {
+  computeHarnessWaveTokenGain,
   computeInvaderTokenGain,
+  computeMultiKillDuplication,
   computeWaveDescentStep,
+  computeWaveFormation,
   computeWaveSpeed,
   computeWordTokenGain,
   getAcceleratedAttackTimer,
@@ -37,13 +40,21 @@ import {
   isGibberish
 } from './balance';
 import { countRealTokens, estimateTokensPerMinute, estimateWordsPerMinute } from './tokenizer';
-import { clearCheckpoint, getNickname, loadCheckpoint, saveCheckpoint } from './storage';
+import {
+  clearCheckpoint,
+  getNickname,
+  loadCheckpoint,
+  loadSnapEnabled,
+  saveCheckpoint,
+  saveSnapEnabled
+} from './storage';
 import type {
   ActiveBoss,
   BossId,
   DefenseAction,
   GameMode,
   GameState,
+  HarnessDirective,
   Invader,
   InvaderType,
   KeyboardMode,
@@ -54,17 +65,25 @@ import type {
 } from './types';
 import {
   drawActiveBoss,
+  drawBoltWithGlow,
+  drawCryoFieldOverlay,
+  drawExplosionRing,
+  drawFractalLightning,
+  drawHyperBeam,
+  drawMuzzleFlash,
+  drawMultiKillTokenChip,
   drawSubQShip,
   drawVoxelBlock,
   drawVoxelInvader,
+  drawVortexSwirl,
   drawWarpOutroHUD,
   formatTime,
   formatTokens,
   getPalette
 } from '../render/voxels';
 import { audioEngine } from '../audio/engine';
-import { SnapJudgeQueue } from '../subq/client';
-import type { BlackBoxPayload } from '../subq/client';
+import { requestNextWaveFromHarness, SnapJudgeQueue } from '../subq/client';
+import type { BlackBoxPayload, HarnessWaveRequest } from '../subq/client';
 
 // ---------------------------------------------------------------------------
 // Public config / events
@@ -83,12 +102,18 @@ export interface EngineConfig {
   onLaunchRequest(lang: Lang): void;
   onGameOver(): void;
   onVictory(): void;
+  /** SubQ Harness opponent directive for the next wave (banner UI). */
+  onHarnessDirective?(directive: HarnessDirective): void;
+  /** Boss OST track changes ('sol' | 'opus' | 'subq' | null -> 'waves'). */
+  onBossTrack?(bossId: BossId | null): void;
 }
 
 interface BoltMeta {
   piercing: boolean;
   critLabel: string;
   target: Invader | 'boss' | null;
+  /** Raw word the player typed that launched this bolt (multi-kill dupes). */
+  combatWord?: string;
 }
 
 const OUTRO_MILESTONES = [
@@ -168,7 +193,16 @@ export class GameEngine {
   private snapQueue: SnapJudgeQueue | null = null;
   private snapApiKey = '';
   private snapAvailable = false;
+  private savantAvailable = false;
   private lastSnapSignature = '';
+
+  // SubQ Harness opponent loop
+  private harnessSpeedBonus = 1;
+  private waveDuplicatedWords: string[] = [];
+  private waveKills = 0;
+  private harnessWavesCompleted = 0;
+  private harnessSeq = 0;
+  private lastCombatWord = '';
 
   // TRUE 4M anti-paste tracking
   private lastInputValue = '';
@@ -227,6 +261,7 @@ export class GameEngine {
       nickname: getNickname() || 'ANON',
       hasApiKey: false,
       subqLive: false,
+      snapEnabled: loadSnapEnabled(),
 
       tokens: 0,
       realTokens: 0,
@@ -327,6 +362,11 @@ export class GameEngine {
     this.freezeDecayTimer = 0;
     this.defeatedBosses.clear();
     this.pendingRealTokens = 0;
+    this.harnessSpeedBonus = 1;
+    this.waveDuplicatedWords = [];
+    this.waveKills = 0;
+    this.lastCombatWord = '';
+    this.harnessSeq++; // invalidate any in-flight Harness wave request
 
     // CRITICAL: never clobber the live playfield dimensions with hardcoded
     // 800x480 defaults — resetGame()/launch() must keep the real viewport
@@ -406,6 +446,17 @@ export class GameEngine {
     s.errorParticles = [];
     s.errorBanners = [];
     s.toasts = [];
+    s.screenFlashes = [];
+    s.muzzleFlashes = [];
+    s.vortexSwirls = [];
+    s.iceShards = [];
+    s.multiKillTokens = [];
+    s.waveWordBuffer = [];
+    s.totalDuplicatedWords = 0;
+    s.harnessPending = false;
+    s.lastHarnessDirective = null;
+    s.activeBossTrack = null;
+    this.harnessWavesCompleted = 0;
 
     this.resetRuntimeFields();
     // Re-sync canvas backing store + derived geometry (dpr/scale/playerY/
@@ -414,7 +465,7 @@ export class GameEngine {
     // instead of stale defaults. Also clears any ghost pixels from the
     // previous run (assigning canvas.width resets the bitmap).
     this.resizeCanvas();
-    audioEngine.setBossMode(false);
+    this.setBossTrackState(null);
     this.cfg.wordInput.value = '';
     this.lastInputValue = '';
     this.lastInputLen = 0;
@@ -454,7 +505,7 @@ export class GameEngine {
     return true;
   }
 
-  private applyCheckpoint(cp: { realTokens: number; runTime: number; wave: number; bossesDefeated: BossId[]; drones: number; railLevel: number; energyShield: boolean; shards: number; typedWordsSample: string[]; wordCount: number; nickname: string }): void {
+  private applyCheckpoint(cp: { realTokens: number; runTime: number; wave: number; bossesDefeated: BossId[]; drones: number; railLevel: number; energyShield: boolean; shards: number; typedWordsSample: string[]; wordCount: number; nickname: string; harnessWavesCompleted?: number; totalDuplicatedWords?: number }): void {
     this.resetGame();
     const s = this.state;
     s.gameMode = 'true4m';
@@ -470,6 +521,12 @@ export class GameEngine {
     s.shards = cp.shards;
     s.typedWordsSample = [...cp.typedWordsSample];
     s.wordCount = cp.wordCount;
+    s.totalDuplicatedWords = cp.totalDuplicatedWords ?? 0;
+    s.waveWordBuffer = [];
+    this.waveDuplicatedWords = [];
+    this.waveKills = 0;
+    this.harnessWavesCompleted = cp.harnessWavesCompleted ?? 0;
+    this.harnessSpeedBonus = 1;
     s.hp = 3;
     s.comboPoints = 0;
     s.rankIdx = 0;
@@ -536,18 +593,40 @@ export class GameEngine {
   }
 
   /** (Re)configure SubQ credentials; recreates the Snap judge queue. */
-  setSubQCredentials(apiKey: string, snapAvailable: boolean): void {
+  setSubQCredentials(apiKey: string, snapAvailable: boolean, savantAvailable = false): void {
     const key = apiKey.trim();
     const s = this.state;
     s.hasApiKey = key.length > 0;
     this.snapAvailable = snapAvailable && key.length > 0;
+    this.savantAvailable = savantAvailable && key.length > 0;
     s.subqLive = this.snapAvailable;
     this.snapApiKey = key;
-    this.snapQueue?.stop();
-    this.snapQueue = this.snapAvailable && key ? new SnapJudgeQueue(key) : null;
+    this.refreshSnapQueue();
     s.snapNoul = null;
     s.snapQuality = null;
     this.lastSnapSignature = '';
+    this.updateSnapStatus();
+  }
+
+  /**
+   * Snap Word Check is strictly opt-in (OFF by default). The judge queue —
+   * and therefore every /v1/systemone request — only exists while a key is
+   * present, Snap is reachable, AND the player enabled the toggle.
+   */
+  private refreshSnapQueue(): void {
+    this.snapQueue?.stop();
+    this.snapQueue =
+      this.snapAvailable && this.snapApiKey && this.state.snapEnabled === true
+        ? new SnapJudgeQueue(this.snapApiKey)
+        : null;
+  }
+
+  /** Toggle Snap Word Check on/off (persisted by storage layer). */
+  setSnapEnabled(enabled: boolean): void {
+    const s = this.state;
+    s.snapEnabled = enabled === true;
+    saveSnapEnabled(s.snapEnabled);
+    this.refreshSnapQueue();
     this.updateSnapStatus();
   }
 
@@ -592,6 +671,48 @@ export class GameEngine {
 
   private addFloatText(x: number, y: number, text: string, color = '#00E5FF', size = 12): void {
     this.state.floatTexts.push({ x, y, text, life: 1.0, maxLife: 1.0, color, size, vy: -38 });
+  }
+
+  /** Subtle plasma sparks near the ship nose while typing. */
+  private spawnTypingSparks(): void {
+    const s = this.state;
+    if (s.runMode !== 'playing') return;
+    for (let i = 0; i < 2; i++) {
+      s.particles.push({
+        x: this.PX + (Math.random() - 0.5) * 22 * this.SC,
+        y: this.PY - (10 + Math.random() * 10) * this.SC,
+        vx: (Math.random() - 0.5) * 46,
+        vy: -(30 + Math.random() * 60),
+        life: 0.22 + Math.random() * 0.18,
+        maxLife: 0.4,
+        size: (1.4 + Math.random() * 1.8) * this.SC,
+        color: Math.random() < 0.6 ? '#00E5FF' : '#FF2E93',
+        gravity: -30,
+        shape: 'circle'
+      });
+    }
+    if (s.particles.length > 420) s.particles.splice(0, s.particles.length - 420);
+  }
+
+  /** Brief full-screen color flash (elemental FX feedback). */
+  private pushScreenFlash(color: string, alpha: number, life: number): void {
+    const s = this.state;
+    (s.screenFlashes ??= []).push({ color, alpha, life, maxLife: life });
+  }
+
+  /** Neon muzzle flashes at both ship pylons when a word fires. */
+  private spawnMuzzleFlashes(color: string): void {
+    const s = this.state;
+    (s.muzzleFlashes ??= []).push(
+      {
+        x: this.PX - 14 * this.SC, y: this.PY - 12 * this.SC,
+        color, radius: 9 * this.SC, life: 0.14, maxLife: 0.14
+      },
+      {
+        x: this.PX + 14 * this.SC, y: this.PY - 12 * this.SC,
+        color, radius: 9 * this.SC, life: 0.14, maxLife: 0.14
+      }
+    );
   }
 
   private getShipStage(): ShipStage {
@@ -709,9 +830,9 @@ export class GameEngine {
     const tokenSub = this.ui.tokenSubMeta;
     if (tokenSub) {
       if (s.gameMode === 'true4m') {
-        const wpm = estimateWordsPerMinute(s.realTokens, s.runTime);
-        const tpm = estimateTokensPerMinute(s.realTokens, s.runTime);
-        tokenSub.textContent = `/ 4M · ${wpm} WPM · ${tpm} TPM`;
+        const wpm = s.runTime >= 2 ? Math.round((s.wordCount / Math.max(3, s.runTime)) * 60) : 0;
+        const dupes = s.totalDuplicatedWords ?? 0;
+        tokenSub.textContent = dupes > 0 ? `/ 4M · ${wpm} WPM · ×${dupes} DUP` : `/ 4M · ${wpm} WPM · W${s.wave}`;
       } else {
         tokenSub.textContent = '/ 4M';
       }
@@ -795,6 +916,17 @@ export class GameEngine {
     let text = 'SNAP DEMO';
     let cls = 'demo';
 
+    if (!this.snapQueue && this.snapApiKey && this.snapAvailable) {
+      // Key verified + Snap reachable, but the player left the toggle OFF.
+      if (this.savantAvailable) {
+        text = 'SAVANT LIVE';
+        cls = 'snap-live';
+      } else {
+        text = 'SNAP OFF';
+        cls = 'demo';
+      }
+    }
+
     if (this.snapQueue) {
       const stats = this.snapQueue.stats();
       s.snapRequests = stats.requests;
@@ -874,7 +1006,9 @@ export class GameEngine {
       shards: s.shards,
       typedWordsSample: s.typedWordsSample.slice(-200),
       wordCount: s.wordCount,
-      nickname: s.nickname
+      nickname: s.nickname,
+      harnessWavesCompleted: this.harnessWavesCompleted,
+      totalDuplicatedWords: s.totalDuplicatedWords ?? 0
     };
   }
 
@@ -934,7 +1068,9 @@ export class GameEngine {
       if (val.length === 1) this.wordStartTime = performance.now();
       if (/[а-яё]/i.test(val)) this.setLang('ru');
       else if (/[a-z]/i.test(val)) this.setLang('en');
-      audioEngine.keyTick(val.length);
+      const lastCh = val.slice(-1);
+      audioEngine.keyTick(val.length, /[A-ZА-ЯЁ]/.test(lastCh));
+      this.spawnTypingSparks();
       this.updateChargeUI();
       if (this.state.runMode === 'prestart') this.updatePrestartHighlight();
 
@@ -1060,7 +1196,9 @@ export class GameEngine {
     this.lastInputValue = val;
     this.lastInputLen = val.length;
     if (val.length === 1) this.wordStartTime = performance.now();
-    audioEngine.keyTick(val.length);
+    const lastCh = val.slice(-1);
+    audioEngine.keyTick(val.length, /[A-ZА-ЯЁ]/.test(lastCh));
+    this.spawnTypingSparks();
     this.updateChargeUI();
     if (this.state.runMode === 'prestart') this.updatePrestartHighlight();
   }
@@ -1082,6 +1220,7 @@ export class GameEngine {
 
     const isFinisher = forceFinisher || /[.!?]$/.test(raw);
     const cleanRaw = raw.replace(/[.!?]+$/, '').trim();
+    this.lastCombatWord = cleanRaw;
 
     if (/[а-яё]/i.test(cleanRaw)) this.setLang('ru');
     else if (/[a-z]/i.test(cleanRaw)) this.setLang('en');
@@ -1097,6 +1236,7 @@ export class GameEngine {
       s.wordCount += 1;
       if (s.typedWords.length < 180) s.typedWords.push(cleanRaw);
       if (s.typedWordsSample.length < 200) s.typedWordsSample.push(cleanRaw);
+      (s.waveWordBuffer ??= []).push(cleanRaw);
       s.combatLog.push(`${formatTime(s.runTime)} ${cleanRaw}`.slice(0, 120));
       if (s.combatLog.length > 400) s.combatLog.splice(0, s.combatLog.length - 400);
       if (s.gameMode === 'true4m') {
@@ -1189,7 +1329,9 @@ export class GameEngine {
       const cx = this.W / 2;
       const cy = alive.length ? alive[alive.length - 1].y : this.H * 0.4;
       if (em === '⚡') {
-        this.triggerElementalEffect({ fx: 'lightning', color: '#00E5FF' } as WordEntry, cx, cy, 10);
+        this.triggerElementalEffect(
+          { fx: 'lightning', color: '#00E5FF' } as WordEntry, cx, cy, 10, cleanRaw
+        );
       } else if (em === '🔥') {
         audioEngine.explosion(true);
         s.fxBeams.push({
@@ -1202,7 +1344,7 @@ export class GameEngine {
       } else if (em === '🧨' || em === '💥' || em === '💣') {
         this.triggerElementalEffect(
           { fx: 'explosion', color: '#FFB800' } as WordEntry,
-          cx, cy, em === '💥' ? 14 : 10
+          cx, cy, em === '💥' ? 14 : 10, cleanRaw
         );
       } else if (em === '🚀') {
         audioEngine.finisher();
@@ -1282,12 +1424,25 @@ export class GameEngine {
     s.decayTimer = 1;
     this.syncRank();
 
+    const wordMatch = s.invaders.find(
+      (i) =>
+        i.alive &&
+        i.wordObj &&
+        (i.wordObj.en.toLowerCase() === lower || i.wordObj.ru.toLowerCase() === lower)
+    );
+    const shotColor = wordMatch
+      ? wordMatch.wordObj!.color
+      : s.rankIdx >= 6
+        ? SUBQ_SHOT_COLORS[Math.floor(this.TM * 10) % 4]
+        : SUBQ_SHOT_COLORS[s.typedWords.length % SUBQ_SHOT_COLORS.length];
+
     if (isFinisher) {
       this.freezeDecayTimer = 3.5;
       audioEngine.finisher();
       this.showToast('SENTENCE FINISHER // +VOLLEY', 'info');
     } else {
-      audioEngine.fire(cleanRaw.length * 0.2);
+      audioEngine.wordFire(cleanRaw.length, isAllCaps, !!wordMatch);
+      this.spawnMuzzleFlashes(shotColor);
     }
 
     // SNAP BOOST: +15% on the next volley, consumed on use.
@@ -1297,14 +1452,8 @@ export class GameEngine {
       this.updateSnapStatus();
     }
 
-    const wordMatch = s.invaders.find(
-      (i) =>
-        i.alive &&
-        i.wordObj &&
-        (i.wordObj.en.toLowerCase() === lower || i.wordObj.ru.toLowerCase() === lower)
-    );
     if (wordMatch) {
-      this.launchBoltInvader(wordMatch, wordMatch.wordObj!.color, dmgMult * 1.4, true);
+      this.launchBoltInvader(wordMatch, wordMatch.wordObj!.color, dmgMult * 1.4, true, 0, cleanRaw);
       return;
     }
 
@@ -1312,10 +1461,6 @@ export class GameEngine {
       .filter((i) => i.alive && !i.wordObj)
       .sort((a, b) => b.y - a.y);
     const target = regulars[0] || s.invaders.find((i) => i.alive) || null;
-    const shotColor =
-      s.rankIdx >= 6
-        ? SUBQ_SHOT_COLORS[Math.floor(this.TM * 10) % 4]
-        : SUBQ_SHOT_COLORS[s.typedWords.length % SUBQ_SHOT_COLORS.length];
 
     const shots = isFinisher ? 3 : 1 + Math.min(2, s.drones);
     for (let i = 0; i < shots; i++) {
@@ -1461,6 +1606,7 @@ export class GameEngine {
     const s = this.state;
     if (!inv.alive) return;
     inv.alive = false;
+    this.waveKills++;
     const col = inv.wordObj ? inv.wordObj.color : '#00E5FF';
     this.shatterVoxel(inv.x, inv.y, col, inv.wordObj ? 16 : 9);
 
@@ -1551,7 +1697,7 @@ export class GameEngine {
   // Waves
   // =========================================================================
 
-  private spawnWave(num: number): void {
+  private spawnWave(num: number, directive?: HarnessDirective | null): void {
     // Defensive: coordinates below MUST be computed from the live playfield
     // size, never from a stale/reset default (see resetRuntimeFields).
     this.resizeCanvas();
@@ -1559,36 +1705,121 @@ export class GameEngine {
     s.wave = num;
     s.invaders = [];
     this.formationDir = 1;
+    this.harnessSpeedBonus = directive
+      ? Math.max(1, Math.min(1.25, directive.speedBonus || 1))
+      : 1;
+    // Fresh per-wave transcript buffers for the Harness exchange.
+    s.waveWordBuffer = [];
+    this.waveDuplicatedWords = [];
+    this.waveKills = 0;
 
-    const cols = this.W < 520 ? 5 : 7;
-    const rows = Math.min(4, 3 + Math.floor((num - 1) / 2));
-    const padX = Math.max(28, this.W * 0.09);
+    // Dynamic enemy count: grows smoothly with tokens/wave progress
+    // (desktop up to 48, mobile up to 28; word enemies 3..7 / 2..5).
+    const form = computeWaveFormation(num, s.tokens, this.W, s.gameMode);
+    const cols = form.cols;
+    const rows = form.rows;
+    const padX = Math.max(24, this.W * 0.07);
     const availW = Math.max(160, this.W - padX * 2);
-    const spacingX = Math.min(84 * this.SC, availW / Math.max(1, cols - 1));
+    const spacingX = Math.min(64 * this.SC, availW / Math.max(1, cols - 1));
     const startX = (this.W - spacingX * (cols - 1)) / 2;
 
     const topY = Math.max(30, this.H * 0.13);
-    const maxH = Math.max(55, (this.DY - topY) * 0.54);
-    const spacingY = Math.min(46 * this.SC, maxH / Math.max(1, rows));
+    const maxH = Math.max(55, (this.DY - topY) * 0.56);
+    const spacingY = Math.min(40 * this.SC, maxH / Math.max(1, rows));
 
+    const formation = directive?.formation ?? 'phalanx';
+    const centerC = (cols - 1) / 2;
+
+    // Directive special words get priority: matching WORD_BANK entries are
+    // dealt to word enemies before random picks.
+    const bankQueue: WordEntry[] = [];
+    if (directive?.specialWords?.length) {
+      const wanted = new Set(directive.specialWords.map((w) => w.trim().toUpperCase()));
+      for (const we of WORD_BANK) {
+        if (wanted.has(we.en.toUpperCase()) || wanted.has(we.ru.toUpperCase())) {
+          bankQueue.push(we);
+        }
+      }
+    }
     const used = new Set<number>();
-    const types: InvaderType[] = ['octopus', 'crab', 'squid'];
-    for (let r = 0; r < rows; r++) {
-      const type = types[Math.min(r, 2)];
-      for (let c = 0; c < cols; c++) {
-        const isWord =
-          (r === 0 && c % 2 === 1) ||
-          (r === 1 && c === Math.floor(cols / 2)) ||
-          (r === 2 && c === cols - 1);
-        let wordObj: WordEntry | null = null;
-        if (isWord) {
-          let idx = 0;
-          for (let tries = 0; tries < 12; tries++) {
-            idx = Math.floor(Math.random() * WORD_BANK.length);
-            if (!used.has(idx)) break;
-          }
+    let bankIdx = 0;
+    const pickWord = (): WordEntry => {
+      if (bankIdx < bankQueue.length) return bankQueue[bankIdx++];
+      for (let tries = 0; tries < 14; tries++) {
+        const idx = Math.floor(Math.random() * WORD_BANK.length);
+        if (!used.has(idx)) {
           used.add(idx);
-          wordObj = WORD_BANK[idx];
+          return WORD_BANK[idx];
+        }
+      }
+      return WORD_BANK[0];
+    };
+
+    const total = cols * rows;
+    const wordSlots = new Set<number>();
+    if (formation === 'fortress') {
+      // Word guards ring the armored core: alternate outer columns per row.
+      for (let i = 0; i < form.wordEnemyCount; i++) {
+        const r = Math.min(rows - 1, Math.floor((i * rows) / Math.max(1, form.wordEnemyCount)));
+        const c = i % 2 === 0 ? 0 : cols - 1;
+        wordSlots.add(Math.min(total - 1, r * cols + c));
+      }
+    } else {
+      for (let i = 0; i < form.wordEnemyCount; i++) {
+        const idx =
+          form.wordEnemyCount === 1
+            ? 0
+            : Math.round((i * (total - 1)) / (form.wordEnemyCount - 1));
+        wordSlots.add(Math.min(total - 1, idx));
+      }
+    }
+
+    const types: InvaderType[] = ['octopus', 'crab', 'squid'];
+    let idx = 0;
+    for (let r = 0; r < rows; r++) {
+      const type = types[Math.min(r, types.length - 1)];
+      for (let c = 0; c < cols; c++, idx++) {
+        let x = startX + c * spacingX;
+        let y = topY + r * spacingY;
+        const dc = Math.abs(c - centerC);
+
+        if (formation === 'swarm') {
+          // Staggered tight waves.
+          x += (r % 2 === 1 ? spacingX * 0.22 : -spacingX * 0.1);
+          y = topY + r * spacingY * 0.86;
+        } else if (formation === 'pincer') {
+          // Dense wings with a center notch: middle rows shove center
+          // cells outward, opening a gap at the heart of the formation.
+          const wing = c < centerC ? -1 : 1;
+          const notch = dc <= 1 && r > 0 ? 1.5 : 0;
+          x += wing * notch * spacingX;
+          y = topY + r * spacingY * 0.9;
+        } else if (formation === 'chevron') {
+          // V opening upward — rows bow toward the center column.
+          y += dc * spacingY * 0.55;
+        }
+
+        // Keep every invader strictly inside visible playfield bounds.
+        x = Math.max(padX, Math.min(this.W - padX, x));
+        y = Math.max(topY - spacingY * 0.4, Math.min(this.DY - 40, y));
+
+        let wordObj: WordEntry | null = null;
+        let hp = 1;
+        let maxHp = 1;
+        if (wordSlots.has(idx)) {
+          wordObj = pickWord();
+          hp = 2;
+          maxHp = 2;
+        }
+        if (
+          formation === 'fortress' &&
+          !wordObj &&
+          dc <= 1 &&
+          r >= 1 &&
+          r <= rows - 2
+        ) {
+          hp = 2; // armored core
+          maxHp = 2;
         }
         s.invaders.push({
           id: this.nextInvaderId++,
@@ -1596,10 +1827,10 @@ export class GameEngine {
           alive: true,
           isWordEnemy: !!wordObj,
           wordObj,
-          x: startX + c * spacingX,
-          y: topY + r * spacingY,
-          hp: wordObj ? 2 : 1,
-          maxHp: wordObj ? 2 : 1,
+          x,
+          y,
+          hp,
+          maxHp,
           frame: 0,
           freezeT: 0,
           hitT: 0,
@@ -1611,8 +1842,109 @@ export class GameEngine {
   }
 
   // =========================================================================
+  // SubQ Harness opponent loop
+  // =========================================================================
+
+  /**
+   * Wave fully cleared -> package the accumulated wave transcript, let the
+   * Harness opponent "read" it (TRUE 4M context-token gain), then spawn the
+   * next wave shaped by the returned directive. Race-guarded so reset /
+   * boss / game-over can never apply a stale response.
+   */
+  private onWaveCleared(): void {
+    const s = this.state;
+    if (s.boss || s.harnessPending || s.runMode !== 'playing') return;
+    s.harnessPending = true;
+    audioEngine.harnessSend();
+    this.showToast('SENDING WAVE TO SUBQ HARNESS...', 'info');
+
+    if (s.gameMode === 'true4m') {
+      const bufferTokens = (s.waveWordBuffer ?? []).reduce(
+        (a, w) => a + countRealTokens(w),
+        0
+      );
+      const dupTokens = this.waveDuplicatedWords.reduce(
+        (a, w) => a + countRealTokens(w),
+        0
+      );
+      const gain = computeHarnessWaveTokenGain({
+        wave: s.wave,
+        playerWaveTokens: Math.max(0, bufferTokens - dupTokens),
+        duplicatedBonusTokens: dupTokens,
+        enemiesKilled: this.waveKills,
+        currentTokens: s.tokens
+      });
+      s.realTokens += gain.totalWaveContextTokens;
+      this.addTokens(gain.totalWaveContextTokens);
+      this.maybeSaveCheckpoint();
+    }
+
+    // A boss spawned or the run ended during the token flush — do NOT
+    // spawn a regular wave over the boss fight / warp outro.
+    if (s.boss || s.tokens >= TARGET_TOKENS || s.runMode !== 'playing') {
+      s.harnessPending = false;
+      return;
+    }
+
+    const req: HarnessWaveRequest = {
+      waveNumber: s.wave,
+      nextWaveNumber: s.wave + 1,
+      mode: s.gameMode,
+      lang: s.lang,
+      nickname: s.nickname,
+      waveWords: [...(s.waveWordBuffer ?? [])],
+      duplicatedSpecWords: [...this.waveDuplicatedWords],
+      enemiesKilled: this.waveKills,
+      currentTokens: s.tokens,
+      targetTokens: TARGET_TOKENS,
+      recentHistorySummary: s.combatLog.slice(-12).join(' | ')
+    };
+    const seq = ++this.harnessSeq;
+    const waveAtRequest = s.wave;
+    void requestNextWaveFromHarness(this.snapApiKey, req)
+      .then((directive) => {
+        const st = this.state;
+        st.harnessPending = false;
+        if (
+          this.destroyed ||
+          seq !== this.harnessSeq ||
+          st.runMode !== 'playing' ||
+          st.boss ||
+          st.wave !== waveAtRequest
+        ) {
+          return;
+        }
+        st.lastHarnessDirective = directive;
+        this.harnessWavesCompleted++;
+        audioEngine.harnessSpawn();
+        this.cfg.onHarnessDirective?.(directive);
+        this.spawnWave(st.wave + 1, directive);
+      })
+      .catch(() => {
+        const st = this.state;
+        st.harnessPending = false;
+        if (
+          !this.destroyed &&
+          st.runMode === 'playing' &&
+          !st.boss &&
+          st.wave === waveAtRequest
+        ) {
+          this.spawnWave(st.wave + 1, null);
+        }
+      });
+  }
+
+  // =========================================================================
   // Boss lifecycle (strict <=120s)
   // =========================================================================
+
+  /** Keep audio track + UI label in sync with the active boss (or waves). */
+  private setBossTrackState(bossId: BossId | null): void {
+    const s = this.state;
+    s.activeBossTrack = bossId;
+    audioEngine.setBossTrack(bossId);
+    this.cfg.onBossTrack?.(bossId);
+  }
 
   private spawnBoss(bossId: BossId): void {
     const s = this.state;
@@ -1622,7 +1954,7 @@ export class GameEngine {
     this.resizeCanvas();
     s.invaders = [];
     s.blockShieldActive = false;
-    audioEngine.setBossMode(true);
+    this.setBossTrackState(bossId);
     audioEngine.bossIntro();
 
     const targetY = Math.max(58, Math.min(this.DY - 76, this.H * 0.28));
@@ -1863,7 +2195,7 @@ export class GameEngine {
     const cfgName = b.config.name;
     this.defeatedBosses.add(defeatedId);
     audioEngine.explosion(true);
-    audioEngine.setBossMode(false);
+    this.setBossTrackState(null);
     const bx = b.x ?? this.W / 2;
     const by = b.y ?? 60;
     this.shatterVoxel(bx, by, '#FFFFFF', 24);
@@ -1891,11 +2223,23 @@ export class GameEngine {
 
     if (defeatedId === 'subq') {
       this.maybeSaveCheckpoint();
-      this.triggerOutro();
+      if (s.runMode === 'playing' && s.tokens < TARGET_TOKENS) {
+        // 1.9M gate cleared — the run continues toward the 4M warp outro.
+        this.showToast(`${cfgName} DESTROYED! FINAL PUSH TO 4M`, 'success');
+        const pending = this.nextPendingBoss();
+        if (pending) this.spawnBoss(pending);
+        else this.spawnWave(s.wave + 1);
+      } else if (s.runMode === 'playing') {
+        this.triggerOutro();
+      }
     } else {
       this.showToast(`${cfgName} DESTROYED!`, 'success');
       this.maybeSaveCheckpoint();
-      if (!s.boss) this.spawnWave(s.wave + 1);
+      if (s.runMode === 'playing' && !s.boss) {
+        const pending = this.nextPendingBoss();
+        if (pending) this.spawnBoss(pending);
+        else this.spawnWave(s.wave + 1);
+      }
     }
   }
 
@@ -1953,7 +2297,7 @@ export class GameEngine {
     this.dashTimer = 0;
     this.boltMeta.clear();
 
-    audioEngine.setBossMode(false);
+    this.setBossTrackState(null);
     audioEngine.setOstDuck(true);
     audioEngine.playWarpOutroAudio();
 
@@ -1998,7 +2342,7 @@ export class GameEngine {
     s.runMode = 'callsign';
     s.tokens = TARGET_TOKENS;
     s.victoryT = s.runTime;
-    audioEngine.setBossMode(false);
+    this.setBossTrackState(null);
     this.clearSavedCheckpoint();
     this.updateHUD();
     this.cfg.onVictory();
@@ -2009,7 +2353,7 @@ export class GameEngine {
     if (s.runMode === 'gameover') return;
     this.maybeSaveCheckpoint(); // capture final state while still 'playing'
     s.runMode = 'gameover';
-    audioEngine.setBossMode(false);
+    this.setBossTrackState(null);
     this.cfg.onGameOver();
   }
 
@@ -2038,6 +2382,13 @@ export class GameEngine {
     const s = this.state;
     s.tokens = Math.max(0, Math.floor(n));
     if (s.gameMode === 'true4m') s.realTokens = Math.max(s.realTokens, s.tokens);
+    if (
+      s.tokens >= TARGET_TOKENS &&
+      this.defeatedBosses.has('subq') &&
+      s.runMode === 'playing'
+    ) {
+      this.triggerOutro();
+    }
   }
 
   fastForwardBossTimer(sec: number): void {
@@ -2148,6 +2499,11 @@ export class GameEngine {
       savantResult: s.savantResult,
       checkpoint: s.checkpoint,
       hasCheckpoint: this.hasCheckpoint(),
+      snapEnabled: s.snapEnabled === true,
+      totalDuplicatedWords: s.totalDuplicatedWords ?? 0,
+      waveWordBufferLen: (s.waveWordBuffer ?? []).length,
+      harnessPending: !!s.harnessPending,
+      activeBossTrack: s.activeBossTrack ?? null,
       canvas: this.getCanvasStats(),
       outro: s.outro ? { t: s.outro.t, stage: s.outro.stage } : null
     };
@@ -2202,17 +2558,86 @@ export class GameEngine {
     return this.state.runMode;
   }
 
+  /** Harness loop stats for __SUBQ_DEBUG__.getHarnessStats(). */
+  getHarnessStats(): {
+    harnessWavesCompleted: number;
+    totalDuplicatedWords: number;
+    waveWordBufferLen: number;
+    lastDirective: HarnessDirective | null;
+    harnessPending: boolean;
+  } {
+    const s = this.state;
+    return {
+      harnessWavesCompleted: this.harnessWavesCompleted,
+      totalDuplicatedWords: s.totalDuplicatedWords ?? 0,
+      waveWordBufferLen: (s.waveWordBuffer ?? []).length,
+      lastDirective: s.lastHarnessDirective ?? null,
+      harnessPending: !!s.harnessPending
+    };
+  }
+
+  /** Active OST track: 'waves' | 'sol' | 'opus' | 'subq'. */
+  getAudioTrack(): string {
+    return audioEngine.getActiveTrack();
+  }
+
+  /** E2E helper: mark every current invader dead -> Harness wave clear. */
+  clearWave(): void {
+    const s = this.state;
+    for (const inv of s.invaders) inv.alive = false;
+  }
+
+  /** E2E helper: respawn the current wave with a Harness directive. */
+  debugSpawnDirective(
+    specialWords: string[],
+    formation: HarnessDirective['formation'] = 'phalanx'
+  ): void {
+    const s = this.state;
+    if (s.runMode !== 'playing') return;
+    const directive: HarnessDirective = {
+      taunt: 'DEBUG DIRECTIVE',
+      formation,
+      specialWords,
+      speedBonus: 1,
+      source: 'harness-sim',
+      model: 'debug',
+      inputTokens: 0,
+      outputTokens: 0,
+      latencyMs: 0,
+      waveNumber: s.wave
+    };
+    s.invaders = [];
+    this.spawnWave(s.wave, directive);
+  }
+
   // =========================================================================
   // Elemental effects
   // =========================================================================
 
-  private triggerElementalEffect(wordObj: WordEntry, cx: number, cy: number, lenScale: number): void {
+  /**
+   * Elemental special-word effect. Counts EVERY invader killed by the
+   * effect (the word enemy itself via `preKilled` + chain/AoE kills) as
+   * totalKills K, then runs computeMultiKillDuplication: the typed special
+   * word is duplicated K times into the wave transcript + typedWords,
+   * real tokens grow by K * countRealTokens(word), and K MultiKillToken
+   * chips fly to the top context bar.
+   */
+  private triggerElementalEffect(
+    wordObj: WordEntry,
+    cx: number,
+    cy: number,
+    lenScale: number,
+    typedWord = '',
+    preKilled = 0
+  ): void {
     const s = this.state;
     const fx = wordObj.fx;
     const alive = s.invaders.filter((i) => i.alive);
+    const killsBefore = this.waveKills;
 
     if (fx === 'lightning') {
       audioEngine.lightning();
+      this.pushScreenFlash('#00E5FF', 0.16, 0.28);
       const bounces = Math.min(7, 2 + Math.floor(lenScale * 0.55));
       let cur = { x: cx, y: cy };
       const hitSet = new Set<Invader>();
@@ -2229,8 +2654,21 @@ export class GameEngine {
         }
         if (!best) break;
         hitSet.add(best);
+        // Jagged multi-point segment for the fractal renderer.
+        const pts = [{ x: cur.x, y: cur.y }];
+        const segs = 3 + Math.floor(Math.random() * 3);
+        for (let k = 1; k < segs; k++) {
+          const f = k / segs;
+          const jx = (Math.random() - 0.5) * 46 * this.SC;
+          const jy = (Math.random() - 0.5) * 46 * this.SC;
+          pts.push({
+            x: cur.x + (best.x - cur.x) * f + jx,
+            y: cur.y + (best.y - cur.y) * f + jy
+          });
+        }
+        pts.push({ x: best.x, y: best.y });
         s.fxLightning.push({
-          points: [{ x: cur.x, y: cur.y }, { x: best.x, y: best.y }],
+          points: pts,
           life: 0.35,
           maxLife: 0.35,
           color: '#00E5FF'
@@ -2240,9 +2678,13 @@ export class GameEngine {
       }
     } else if (fx === 'explosion') {
       audioEngine.explosion(true);
+      this.pushScreenFlash('#FF2E93', 0.22, 0.3);
+      this.pushScreenFlash('#FFB800', 0.12, 0.22);
       const radius = (65 + lenScale * 14) * this.SC;
-      s.fxRings.push({ x: cx, y: cy, r: 8, maxR: radius, color: '#FF2E93', life: 0.45 });
-      this.shake = Math.max(this.shake, 9);
+      s.fxRings.push({ x: cx, y: cy, r: 8, maxR: radius, color: '#FFB800', life: 0.45 });
+      this.shake = Math.max(this.shake, 12);
+      this.shatterVoxel(cx, cy, '#FFB800', 14);
+      this.shatterVoxel(cx, cy, '#FF2E93', 14);
       alive.forEach((inv) => {
         if (!inv.wordObj && Math.hypot(inv.x - cx, inv.y - cy) <= radius) {
           this.destroyInvader(inv, 1.35);
@@ -2257,6 +2699,22 @@ export class GameEngine {
       s.cryoTimer = cryoLen;
       const radius = (70 + lenScale * 11) * this.SC;
       s.fxRings.push({ x: cx, y: cy, r: 6, maxR: radius, color: '#38BDF8', life: 0.5 });
+      // Shatter into drifting ice shards.
+      (s.iceShards ??= []).length = 0;
+      for (let i = 0; i < 16; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const spd = 50 + Math.random() * 130;
+        s.iceShards.push({
+          x: cx + (Math.random() - 0.5) * 40 * this.SC,
+          y: cy + (Math.random() - 0.5) * 30 * this.SC,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd - 30,
+          size: (3 + Math.random() * 5) * this.SC,
+          rot: Math.random() * Math.PI,
+          life: 0.9 + Math.random() * 0.5,
+          maxLife: 1.3
+        });
+      }
       alive.forEach((inv) => {
         if (!inv.wordObj && Math.hypot(inv.x - cx, inv.y - cy) <= radius) {
           this.destroyInvader(inv, 1.2);
@@ -2264,13 +2722,16 @@ export class GameEngine {
       });
       this.showToast(`CRYO FREEZE // ${cryoLen.toFixed(1)}s`, 'info');
     } else if (fx === 'beam') {
-      audioEngine.explosion(true);
+      audioEngine.beam();
+      this.pushScreenFlash('#7C5CFF', 0.16, 0.26);
+      this.pushScreenFlash('#FFB800', 0.1, 0.2);
       this.shake = Math.max(this.shake, 11);
       s.fxBeams.push({
         x1: 0, y1: cy, x2: this.W, y2: cy,
         color: wordObj.color, life: 0.4, width: 11
       });
       if (lenScale >= 8) {
+        // Long words fire a cross-beam as well.
         s.fxBeams.push({
           x1: cx, y1: 0, x2: cx, y2: this.DY,
           color: '#FFB800', life: 0.45, width: 11
@@ -2283,16 +2744,60 @@ export class GameEngine {
         if (inRow || inCol) this.destroyInvader(inv, 1.5);
       });
     } else if (fx === 'vortex') {
-      audioEngine.explosion(true);
+      audioEngine.vortex();
       const radius = (90 + lenScale * 15) * this.SC;
+      (s.vortexSwirls ??= []).push({
+        x: cx, y: cy, radius, life: 0.85, maxLife: 0.85,
+        color: wordObj.color || '#A855F7', angle: Math.random() * Math.PI * 2
+      });
       s.fxRings.push({ x: cx, y: cy, r: radius, maxR: 6, color: '#A855F7', life: 0.45 });
+      // Implode with sparks: everything in radius collapses into the core.
       alive.forEach((inv) => {
         if (!inv.wordObj && Math.hypot(inv.x - cx, inv.y - cy) <= radius) {
-          inv.x = cx;
-          inv.y = cy;
+          this.shatterVoxel(cx, cy, '#A855F7', 6);
           this.destroyInvader(inv, 1.4);
         }
       });
+      this.shake = Math.max(this.shake, 8);
+    }
+
+    // ---- Multi-kill spec-word duplication ----
+    const totalKills = preKilled + (this.waveKills - killsBefore);
+    const typed = (typedWord || wordObj.en || '').trim();
+    if (totalKills > 0 && typed) {
+      const dup = computeMultiKillDuplication(typed, totalKills);
+      (s.waveWordBuffer ??= []).push(...dup.duplicatedWords);
+      this.waveDuplicatedWords.push(...dup.duplicatedWords);
+      s.totalDuplicatedWords = (s.totalDuplicatedWords ?? 0) + dup.duplicatedWords.length;
+      s.realTokens += dup.addedRealTokens;
+      if (s.gameMode === 'true4m') this.addTokens(dup.addedRealTokens);
+      for (const w of dup.duplicatedWords) {
+        if (s.typedWords.length < 400) s.typedWords.push(w);
+        if (s.typedWordsSample.length < 400) s.typedWordsSample.push(w);
+      }
+      audioEngine.multiKill(totalKills);
+
+      const label = `${typed.toUpperCase().slice(0, 12)} ×${totalKills}`;
+      const chips = Math.min(totalKills, 12);
+      for (let i = 0; i < chips; i++) {
+        (s.multiKillTokens ??= []).push({
+          x: this.PX + (Math.random() - 0.5) * 36 * this.SC,
+          y: this.PY - (24 + Math.random() * 34) * this.SC,
+          tx: this.W * 0.3 + (Math.random() - 0.5) * 70,
+          ty: 46,
+          label,
+          color: wordObj.color || '#FFB800',
+          t: Math.random() * 0.15,
+          speed: 560 + Math.random() * 320
+        });
+      }
+      if ((s.multiKillTokens?.length ?? 0) > 26) {
+        s.multiKillTokens!.splice(0, s.multiKillTokens!.length - 26);
+      }
+      this.showToast(
+        `${typed.toUpperCase()} ×${totalKills} DUPES (+${dup.addedRealTokens} TOK)`,
+        'success'
+      );
     }
   }
 
@@ -2308,7 +2813,8 @@ export class GameEngine {
     piercing: boolean,
     sideBias: number,
     target: Invader | 'boss' | null,
-    critLabel = ''
+    critLabel = '',
+    combatWord = ''
   ): void {
     const s = this.state;
     const side = sideBias || (Math.random() < 0.5 ? -1 : 1);
@@ -2335,7 +2841,7 @@ export class GameEngine {
       alive: true,
       trail: []
     });
-    this.boltMeta.set(id, { piercing, critLabel, target });
+    this.boltMeta.set(id, { piercing, critLabel, target, combatWord });
   }
 
   private launchBoltInvader(
@@ -2343,9 +2849,10 @@ export class GameEngine {
     color: string,
     dmgMult: number,
     piercing: boolean,
-    sideBias?: number
+    sideBias?: number,
+    combatWord = ''
   ): void {
-    this.launchBoltCore(inv.x, inv.y, color, dmgMult, piercing, sideBias ?? 0, inv);
+    this.launchBoltCore(inv.x, inv.y, color, dmgMult, piercing, sideBias ?? 0, inv, '', combatWord);
   }
 
   private launchBoltToBoss(
@@ -2428,7 +2935,10 @@ export class GameEngine {
             this.destroyInvader(tgt, b.damage);
             if (wObj) {
               const label = (s.lang === 'ru' ? wObj.ru : wObj.en).length;
-              this.triggerElementalEffect(wObj, tgt.x, tgt.y, label);
+              this.triggerElementalEffect(
+                wObj, tgt.x, tgt.y, label,
+                meta?.combatWord || this.lastCombatWord, 1
+              );
             }
           }
         }
@@ -2501,6 +3011,46 @@ export class GameEngine {
       if (eb.y !== undefined) eb.y -= 18 * dt;
       eb.life -= dt;
       if (eb.life <= 0) s.errorBanners.splice(i, 1);
+    }
+    for (let i = (s.screenFlashes ?? []).length - 1; i >= 0; i--) {
+      const f = s.screenFlashes![i];
+      f.life -= dt;
+      if (f.life <= 0) s.screenFlashes!.splice(i, 1);
+    }
+    for (let i = (s.muzzleFlashes ?? []).length - 1; i >= 0; i--) {
+      const m = s.muzzleFlashes![i];
+      m.life -= dt;
+      if (m.life <= 0) s.muzzleFlashes!.splice(i, 1);
+    }
+    for (let i = (s.vortexSwirls ?? []).length - 1; i >= 0; i--) {
+      const v = s.vortexSwirls![i];
+      v.life -= dt;
+      v.angle += dt * 5.5;
+      if (v.life <= 0) s.vortexSwirls!.splice(i, 1);
+    }
+    for (let i = (s.iceShards ?? []).length - 1; i >= 0; i--) {
+      const sh = s.iceShards![i];
+      sh.x += sh.vx * dt;
+      sh.y += sh.vy * dt;
+      sh.vy += 160 * dt;
+      sh.vx *= Math.pow(0.6, dt);
+      sh.rot += dt * 4;
+      sh.life -= dt;
+      if (sh.life <= 0) s.iceShards!.splice(i, 1);
+    }
+    for (let i = (s.multiKillTokens ?? []).length - 1; i >= 0; i--) {
+      const m = s.multiKillTokens![i];
+      const dx = m.tx - m.x;
+      const dy = m.ty - m.y;
+      const d = Math.hypot(dx, dy);
+      if (d < 8) {
+        s.multiKillTokens!.splice(i, 1);
+        continue;
+      }
+      const stepLen = Math.min(d, m.speed * dt);
+      m.x += (dx / d) * stepLen;
+      m.y += (dy / d) * stepLen;
+      m.t = Math.min(1, m.t + dt * 1.6);
     }
   }
 
@@ -2861,21 +3411,26 @@ export class GameEngine {
       }
 
       const alive = s.invaders.filter((i) => i.alive);
-      if (alive.length === 0) this.spawnWave(s.wave + 1);
-
-      const speed = computeWaveSpeed(s.wave, s.gameMode, this.SC);
-      if (alive.length > 0 && (s.cryoTimer ?? 0) <= 0) {
-        let hitEdge = false;
-        for (const inv of alive) {
-          inv.x += this.formationDir * speed * dt;
-          if (inv.x < 26 || inv.x > this.W - 26) hitEdge = true;
-        }
-        if (hitEdge) {
-          this.formationDir *= -1;
-          const stepY = computeWaveDescentStep(this.H, s.gameMode);
+      if (alive.length === 0) {
+        this.onWaveCleared();
+      } else {
+        const aliveRatio = alive.length / Math.max(1, s.invaders.length);
+        const speed =
+          computeWaveSpeed(s.wave, s.gameMode, this.SC, this.W, aliveRatio) *
+          this.harnessSpeedBonus;
+        if ((s.cryoTimer ?? 0) <= 0) {
+          let hitEdge = false;
           for (const inv of alive) {
-            inv.y += stepY;
-            inv.x = Math.max(26, Math.min(this.W - 26, inv.x));
+            inv.x += this.formationDir * speed * dt;
+            if (inv.x < 26 || inv.x > this.W - 26) hitEdge = true;
+          }
+          if (hitEdge) {
+            this.formationDir *= -1;
+            const stepY = computeWaveDescentStep(this.H, s.gameMode);
+            for (const inv of alive) {
+              inv.y += stepY;
+              inv.x = Math.max(26, Math.min(this.W - 26, inv.x));
+            }
           }
         }
       }
@@ -3028,59 +3583,66 @@ export class GameEngine {
     for (const b of s.bolts) {
       if (b.trail.length > 1) {
         const piercing = this.boltMeta.get(b.id)?.piercing ?? false;
-        ctx.strokeStyle = b.color;
-        ctx.lineWidth = (piercing ? 4 : 2.6) * scale;
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(b.trail[0].x, b.trail[0].y);
-        for (let k = 1; k < b.trail.length; k++) ctx.lineTo(b.trail[k].x, b.trail[k].y);
-        ctx.stroke();
+        drawBoltWithGlow(ctx, b.trail, b.color, piercing, scale);
       }
     }
 
     for (const r of s.fxRings) {
-      ctx.strokeStyle = r.color;
-      ctx.globalAlpha = Math.max(0, r.life * 2);
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.arc(r.x, r.y, Math.max(2, r.r), 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.globalAlpha = 1;
+      drawExplosionRing(
+        ctx, r.x, r.y,
+        Math.max(2, r.r),
+        Math.max(r.maxR ?? r.r * 2, r.r),
+        r.color,
+        Math.min(1, Math.max(0, r.life * 2)),
+        scale
+      );
     }
     for (const bm of s.fxBeams) {
-      ctx.strokeStyle = bm.color;
-      ctx.globalAlpha = Math.max(0, bm.life * 2.2);
-      ctx.lineWidth = (bm.width || 11) * scale;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(bm.x1, bm.y1);
-      ctx.lineTo(bm.x2, bm.y2);
-      ctx.stroke();
-      if ((bm.width || 11) >= 16) {
-        ctx.strokeStyle = '#FFFFFF';
-        ctx.lineWidth = (bm.width * 0.4) * scale;
-        ctx.stroke();
-      }
-      ctx.globalAlpha = 1;
+      drawHyperBeam(
+        ctx, bm.x1, bm.y1, bm.x2, bm.y2,
+        bm.width || 11, bm.color,
+        Math.max(0, bm.life * 2.2), scale
+      );
     }
     for (const ln of s.fxLightning) {
-      ctx.strokeStyle = ln.color;
-      ctx.globalAlpha = Math.max(0, ln.life * 3);
-      ctx.lineWidth = 2.2;
-      ctx.beginPath();
       const pts = ln.points ?? [];
       if (pts.length >= 2) {
-        ctx.moveTo(pts[0].x, pts[0].y);
-        for (let k = 1; k < pts.length; k++) {
-          const midX = (pts[k - 1].x + pts[k].x) / 2 + (Math.random() - 0.5) * 18;
-          const midY = (pts[k - 1].y + pts[k].y) / 2 + (Math.random() - 0.5) * 18;
-          ctx.lineTo(midX, midY);
-          ctx.lineTo(pts[k].x, pts[k].y);
-        }
+        drawFractalLightning(ctx, pts, ln.color, Math.max(0, ln.life * 3), scale);
       }
-      ctx.stroke();
-      ctx.globalAlpha = 1;
     }
+
+    // Vortex swirls (gravity wells left behind by VORTEX/GRAVITY words).
+    for (const v of s.vortexSwirls ?? []) {
+      const prog = Math.max(0, v.life / v.maxLife);
+      drawVortexSwirl(
+        ctx, v.x, v.y,
+        v.radius * (0.7 + 0.3 * prog),
+        v.angle, v.color,
+        Math.min(1, prog * 1.6), scale
+      );
+    }
+
+    // Cryo shards drifting down after an ICE/FROST freeze blast.
+    for (const sh of s.iceShards ?? []) {
+      const a = Math.max(0, sh.life / sh.maxLife);
+      ctx.save();
+      ctx.translate(sh.x, sh.y);
+      ctx.rotate(sh.rot);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = '#BAE6FD';
+      ctx.shadowColor = '#38BDF8';
+      ctx.shadowBlur = 6;
+      const sz = sh.size;
+      ctx.beginPath();
+      ctx.moveTo(0, -sz);
+      ctx.lineTo(sz * 0.7, 0);
+      ctx.lineTo(0, sz);
+      ctx.lineTo(-sz * 0.7, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.globalAlpha = 1;
 
     for (const p of s.particles) {
       ctx.globalAlpha = Math.max(0, p.life);
@@ -3104,6 +3666,12 @@ export class GameEngine {
         chargeLen: 0,
         drones: 0
       });
+    }
+
+    // Muzzle flashes at the ship pylons on word fire.
+    for (const m of s.muzzleFlashes ?? []) {
+      const prog = Math.max(0, m.life / m.maxLife);
+      drawMuzzleFlash(ctx, m.x, m.y, m.color, m.radius * (0.6 + 0.4 * prog), prog);
     }
 
     const blinkHide = this.invulnTimer > 0 && Math.floor(time * 16) % 2 === 0;
@@ -3158,6 +3726,17 @@ export class GameEngine {
         phaseLabel: b.phaseLabel
       });
       this.lastRenderedBoss = 1;
+    }
+
+    // Multi-kill spec-word chips streaming toward the top context bar.
+    for (const m of s.multiKillTokens ?? []) {
+      const a = Math.max(0, Math.min(1, (1 - m.t) * 1.4));
+      drawMultiKillTokenChip(ctx, m.x, m.y, m.label, m.color, a, scale);
+    }
+
+    // Cryo field overlay while the freeze timer is running.
+    if ((s.cryoTimer ?? 0) > 0) {
+      drawCryoFieldOverlay(ctx, W, H, s.cryoTimer ?? 0, time);
     }
 
     for (const f of s.floatTexts) {
@@ -3234,6 +3813,15 @@ export class GameEngine {
         ctx.fillRect(-30, -30, W + 60, H + 60);
       }
     }
+
+    // Elemental screen flashes — drawn last so they wash over the frame.
+    for (const f of s.screenFlashes ?? []) {
+      const prog = Math.max(0, f.life / f.maxLife);
+      ctx.fillStyle = f.color;
+      ctx.globalAlpha = f.alpha * prog;
+      ctx.fillRect(-shakePad - 10, -shakePad - 10, W + shakePad * 2 + 20, H + shakePad * 2 + 20);
+    }
+    ctx.globalAlpha = 1;
 
     ctx.restore();
   }

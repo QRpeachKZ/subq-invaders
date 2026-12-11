@@ -2,11 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   analyzeBlackBoxWithSavant,
   buildFallbackVerdict,
+  buildSimulatedHarnessWave,
   evaluateWithSnap,
   getApiBaseUrl,
+  requestNextWaveFromHarness,
   SnapJudgeQueue,
   verifySubQKey,
-  type BlackBoxPayload
+  type BlackBoxPayload,
+  type HarnessWaveRequest
 } from '../../src/subq/client';
 import type { SnapEvaluation } from '../../src/game/types';
 
@@ -507,5 +510,233 @@ describe('buildFallbackVerdict', () => {
   it('uses Russian verdict when typed words contain cyrillic', () => {
     const v = buildFallbackVerdict(makePayload({ typedWords: ['машина', 'контекст'] }));
     expect(v.verdict).toMatch(/[А-Яа-я]/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// SubQ Harness wave opponent
+// ---------------------------------------------------------------------------
+
+function makeHarnessReq(overrides: Partial<HarnessWaveRequest> = {}): HarnessWaveRequest {
+  return {
+    waveNumber: 4,
+    nextWaveNumber: 5,
+    mode: 'lite',
+    lang: 'en',
+    nickname: 'NEO_RIDER',
+    waveWords: ['hello', 'context', 'overdrive'],
+    duplicatedSpecWords: ['flux', 'nova'],
+    enemiesKilled: 17,
+    currentTokens: 152_300,
+    targetTokens: 4_000_000,
+    recentHistorySummary: 'cleared waves 1-4, boss sol defeated',
+    ...overrides
+  };
+}
+
+function harnessChatResponse(content: string, status = 200) {
+  return jsonResponse(status, {
+    choices: [{ message: { content } }],
+    usage: { prompt_tokens: 321, completion_tokens: 45 }
+  });
+}
+
+describe('buildSimulatedHarnessWave', () => {
+  it('produces a valid offline response quoting a real player word', () => {
+    const res = buildSimulatedHarnessWave(makeHarnessReq());
+    expect(res.source).toBe('harness-sim');
+    expect(['phalanx', 'pincer', 'swarm', 'fortress', 'chevron']).toContain(res.formation);
+    expect(res.speedBonus).toBeGreaterThanOrEqual(1.0);
+    expect(res.speedBonus).toBeLessThanOrEqual(1.25);
+    expect(res.specialWords.length).toBeGreaterThan(0);
+    // taunt must quote one of the player's actual words
+    const pool = ['hello', 'context', 'overdrive', 'flux', 'nova'];
+    expect(pool.some((w) => res.taunt.toLowerCase().includes(w))).toBe(true);
+    expect(res.waveNumber).toBe(4);
+  });
+
+  it('rotates formations by wave number', () => {
+    const f = (w: number) => buildSimulatedHarnessWave(makeHarnessReq({ waveNumber: w })).formation;
+    expect(f(1)).not.toBe(f(8));
+    expect(['phalanx', 'pincer', 'swarm', 'fortress', 'chevron']).toContain(f(10));
+  });
+
+  it('produces Russian taunts and special words when lang=ru', () => {
+    const res = buildSimulatedHarnessWave(
+      makeHarnessReq({ lang: 'ru', waveWords: ['привет', 'контекст'], duplicatedSpecWords: [] })
+    );
+    expect(res.taunt).toMatch(/[А-Яа-яЁё]/);
+    expect(res.specialWords.some((w) => /[А-Яа-яЁё]/.test(w))).toBe(true);
+  });
+
+  it('never contains an API key (has no key input at all)', () => {
+    const res = buildSimulatedHarnessWave(makeHarnessReq());
+    expect(JSON.stringify(res)).not.toContain('sk-');
+  });
+});
+
+describe('requestNextWaveFromHarness', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('returns simulated wave immediately when apiKey is empty (no fetch)', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const res = await requestNextWaveFromHarness('   ', makeHarnessReq());
+    expect(res.source).toBe('harness-sim');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('parses live 200 JSON into savant-live response', async () => {
+    const fetchMock = vi.fn(async (_i: RequestInfo | URL, _init?: RequestInit) =>
+      harnessChatResponse(
+        '{"taunt":"Your word \\"overdrive\\" is already logged, pilot.","formation":"pincer","special_words":["VOID","RIFT"],"speed_bonus":1.15}'
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await requestNextWaveFromHarness('sk-live', makeHarnessReq());
+    expect(res.source).toBe('savant-live');
+    expect(res.formation).toBe('pincer');
+    expect(res.specialWords).toEqual(['VOID', 'RIFT']);
+    expect(res.speedBonus).toBeCloseTo(1.15);
+    expect(res.taunt).toContain('overdrive');
+    expect(res.inputTokens).toBe(321);
+    expect(res.outputTokens).toBe(45);
+    expect(res.waveNumber).toBe(4);
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('https://api.subq.ai/v1/chat/completions');
+    expect((init.headers as Record<string, string>).Authorization).toBe('Bearer sk-live');
+  });
+
+  it('parses fenced ```json code-fence responses', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_i: RequestInfo | URL, _init?: RequestInit) =>
+        harnessChatResponse(
+          '```json\n{"taunt":"Fence test taunt.","formation":"fortress","special_words":["NOVA"],"speed_bonus":1.05}\n```'
+        )
+      )
+    );
+    const res = await requestNextWaveFromHarness('sk-x', makeHarnessReq());
+    expect(res.source).toBe('savant-live');
+    expect(res.formation).toBe('fortress');
+    expect(res.speedBonus).toBeCloseTo(1.05);
+  });
+
+  it('sends reasoning_effort low and NO temperature / max_tokens', async () => {
+    const fetchMock = vi.fn(async (_i: RequestInfo | URL, _init?: RequestInit) =>
+      harnessChatResponse('{"taunt":"t","formation":"swarm","special_words":[],"speed_bonus":1.0}')
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await requestNextWaveFromHarness('sk-x', makeHarnessReq());
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(body.model).toBe('subq-savant-latest');
+    expect(body.reasoning_effort).toBe('low');
+    expect('temperature' in body).toBe(false);
+    expect('max_tokens' in body).toBe(false);
+    const userMsg = (body.messages as { role: string; content: string }[])[1];
+    expect(userMsg.content).toContain('overdrive'); // duplicated spec words in transcript
+    expect(userMsg.content).toContain('flux');
+  });
+
+  it('clamps out-of-range speed_bonus and rejects invalid formation', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_i: RequestInfo | URL, _init?: RequestInit) =>
+        harnessChatResponse('{"taunt":"clamp me","formation":"phalanx","special_words":[],"speed_bonus":9.9}')
+      )
+    );
+    const res = await requestNextWaveFromHarness('sk-x', makeHarnessReq());
+    expect(res.source).toBe('savant-live');
+    expect(res.speedBonus).toBeLessThanOrEqual(1.3);
+    expect(res.speedBonus).toBeGreaterThanOrEqual(0.95);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_i: RequestInfo | URL, _init?: RequestInit) =>
+        harnessChatResponse('{"taunt":"bad form","formation":"banana","special_words":[],"speed_bonus":1.1}')
+      )
+    );
+    const res2 = await requestNextWaveFromHarness('sk-x', makeHarnessReq());
+    expect(res2.source).toBe('harness-sim'); // invalid formation -> graceful fallback
+  });
+
+  it('falls back to sim on 403 without leaking the API key', async () => {
+    const secret = 'subq_HARNESS_SECRET_999';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_i: RequestInfo | URL, _init?: RequestInit) => jsonResponse(403, { error: 'forbidden' }))
+    );
+    const res = await requestNextWaveFromHarness(secret, makeHarnessReq());
+    expect(res.source).toBe('harness-sim');
+    expect(res.formation).toBeTruthy();
+    expect(JSON.stringify(res)).not.toContain(secret);
+  });
+
+  it('falls back to sim on 401', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_i: RequestInfo | URL, _init?: RequestInit) => jsonResponse(401, {}))
+    );
+    const res = await requestNextWaveFromHarness('sk-bad', makeHarnessReq());
+    expect(res.source).toBe('harness-sim');
+  });
+
+  it('falls back to sim on network error', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new Error('ECONNREFUSED'))));
+    const res = await requestNextWaveFromHarness('sk-x', makeHarnessReq());
+    expect(res.source).toBe('harness-sim');
+    expect(res.latencyMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it('falls back to sim when the request times out (6500ms abort)', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(
+      (_i: RequestInfo | URL, init?: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('The operation was aborted.', 'AbortError'))
+          );
+        })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const p = requestNextWaveFromHarness('sk-x', makeHarnessReq());
+    await vi.advanceTimersByTimeAsync(6_600);
+    const res = await p;
+    expect(res.source).toBe('harness-sim');
+  });
+
+  it('falls back to sim on unparseable / empty content', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_i: RequestInfo | URL, _init?: RequestInit) =>
+        harnessChatResponse('I cannot comply with that request.')
+      )
+    );
+    const res = await requestNextWaveFromHarness('sk-x', makeHarnessReq());
+    expect(res.source).toBe('harness-sim');
+  });
+
+  it('never leaks the API key into any result path', async () => {
+    const secret = 'subq_LEAK_CHECK_ABC';
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new Error(`Bearer ${secret} failed`))));
+      const res = await requestNextWaveFromHarness(secret, makeHarnessReq());
+      expect(JSON.stringify(res)).not.toContain(secret);
+      expect(logSpy).not.toHaveBeenCalled();
+      expect(errSpy).not.toHaveBeenCalled();
+    } finally {
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+    }
   });
 });

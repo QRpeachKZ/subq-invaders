@@ -305,6 +305,75 @@ export interface True4MCheckpoint {
   wordCount: number;
   nickname: string;
   savedAt: number;
+  harnessWavesCompleted?: number;
+  totalDuplicatedWords?: number;
+}
+
+// ---------------------------------------------------------------------------
+// SubQ Harness + arcade FX types (Stage A1)
+// ---------------------------------------------------------------------------
+
+export type HarnessFormation = 'phalanx' | 'pincer' | 'swarm' | 'fortress' | 'chevron';
+
+export interface HarnessDirective {
+  taunt: string;
+  formation: HarnessFormation;
+  specialWords: string[];
+  speedBonus: number;
+  source: 'savant-live' | 'harness-sim';
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  latencyMs: number;
+  waveNumber: number;
+}
+
+export interface ScreenFlash {
+  color: string;
+  alpha: number;
+  life: number;
+  maxLife: number;
+}
+
+export interface VortexSwirl {
+  x: number;
+  y: number;
+  radius: number;
+  life: number;
+  maxLife: number;
+  color: string;
+  angle: number;
+}
+
+export interface IceShard {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  rot: number;
+  life: number;
+  maxLife: number;
+}
+
+export interface MuzzleFlash {
+  x: number;
+  y: number;
+  color: string;
+  radius: number;
+  life: number;
+  maxLife: number;
+}
+
+export interface MultiKillTokenParticle {
+  x: number;
+  y: number;
+  tx: number;
+  ty: number;
+  label: string;
+  color: string;
+  t: number;
+  speed: number;
 }
 
 export interface UpgradeState {
@@ -425,4 +494,17 @@ export interface GameState {
   panicUses?: number;
   lastWord?: string;
   wordStartTime?: number;
+
+  // ---- Snap toggle + SubQ Harness / FX runtime state ----
+  snapEnabled?: boolean;
+  screenFlashes?: ScreenFlash[];
+  vortexSwirls?: VortexSwirl[];
+  iceShards?: IceShard[];
+  muzzleFlashes?: MuzzleFlash[];
+  multiKillTokens?: MultiKillTokenParticle[];
+  lastHarnessDirective?: HarnessDirective | null;
+  waveWordBuffer?: string[];
+  totalDuplicatedWords?: number;
+  harnessPending?: boolean;
+  activeBossTrack?: string | null;
 }

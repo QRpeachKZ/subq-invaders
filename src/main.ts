@@ -20,6 +20,7 @@ import {
   getNickname,
   listLeaderboard,
   loadCheckpoint,
+  loadSnapEnabled,
   setApiKey,
   setGameMode,
   setKbdHeight,
@@ -38,6 +39,7 @@ import { createDockedKeyboard } from './ui/keyboard';
 import type { DockedKeyboardController } from './ui/keyboard';
 import type {
   GameMode,
+  HarnessDirective,
   Lang,
   League,
   SavantVerdict,
@@ -67,6 +69,10 @@ const els = {
   dockedKbd: $in<HTMLElement>('dockedKbd'),
   breachVignette: $in<HTMLElement>('breachVignette'),
   arcadeToast: $in<HTMLElement>('arcadeToast'),
+  harnessBanner: $in<HTMLElement>('harnessBanner'),
+  harnessSource: $in<HTMLElement>('harnessSource'),
+  harnessFormation: $in<HTMLElement>('harnessFormation'),
+  harnessTaunt: $in<HTMLElement>('harnessTaunt'),
 
   modeBadge: $in<HTMLElement>('modeBadge'),
   pilotChip: $in<HTMLElement>('pilotChip'),
@@ -85,6 +91,7 @@ const els = {
   chipSavantStatus: $in<HTMLElement>('chipSavantStatus'),
   modeCardLite: $in<HTMLElement>('modeCardLite'),
   modeCardTrue4m: $in<HTMLElement>('modeCardTrue4m'),
+  setupSnapToggle: $in<HTMLInputElement>('setupSnapToggle'),
   checkpointBanner: $in<HTMLElement>('checkpointBanner'),
   checkpointInfo: $in<HTMLElement>('checkpointInfo'),
   btnResumeCheckpoint: $in<HTMLElement>('btnResumeCheckpoint'),
@@ -107,6 +114,7 @@ const els = {
   popPlus: $in<HTMLElement>('popPlus'),
   btnKbdMode: $in<HTMLElement>('btnKbdMode'),
   btnOst: $in<HTMLElement>('btnOst'),
+  ostTrackLabel: $in<HTMLElement>('ostTrackLabel'),
   btnTheme: $in<HTMLElement>('btnTheme'),
 
   settingsOverlay: $in<HTMLElement>('settingsOverlay'),
@@ -118,6 +126,7 @@ const els = {
   btnSettingsClear: $in<HTMLElement>('btnSettingsClear'),
   settingsSnapChip: $in<HTMLElement>('settingsSnapChip'),
   settingsSavantChip: $in<HTMLElement>('settingsSavantChip'),
+  settingsSnapToggle: $in<HTMLInputElement>('settingsSnapToggle'),
   btnSettingsClose: $in<HTMLElement>('btnSettingsClose'),
 
   gameOverOverlay: $in<HTMLElement>('gameOverOverlay'),
@@ -293,7 +302,7 @@ async function runVerify(opts: {
   opts.statusMsg.className = `status-line ${res.ok ? 'live' : res.status === 'early-access' ? 'warn' : 'error'}`;
   applyVerifyResultToChips(res, opts.snapChip, opts.savantChip);
   // Mirror into HUD snap pill via engine credentials.
-  engine?.setSubQCredentials(getApiKey(), res.snapAvailable);
+  engine?.setSubQCredentials(getApiKey(), res.snapAvailable, res.savantAvailable);
 }
 
 // ---------------------------------------------------------------------------
@@ -348,7 +357,12 @@ function tryLaunch(lang?: Lang): void {
   engine?.setLang(selectedLang);
   engine?.setKeyboardMode(kbd?.getMode() ?? 'native');
   engine?.setTheme(currentTheme);
-  engine?.setSubQCredentials(getApiKey(), lastVerifyResult?.snapAvailable ?? false);
+  engine?.setSubQCredentials(
+    getApiKey(),
+    lastVerifyResult?.snapAvailable ?? false,
+    lastVerifyResult?.savantAvailable ?? false
+  );
+  hideHarnessBanner();
 
   hideOverlay(els.prestartOverlay);
   hideOverlay(els.gameOverOverlay);
@@ -424,7 +438,9 @@ function certParams(isCrash: boolean): CertificateParams {
     shipStage: shipStageForTokens(tokens),
     bossesDefeated: null,
     typedWords: s?.typedWords ?? [],
-    savantVerdict: s?.savantResult ?? null
+    savantVerdict: s?.savantResult ?? null,
+    harnessWaves: engine?.getHarnessStats().harnessWavesCompleted ?? 0,
+    duplicatedWords: s?.totalDuplicatedWords ?? 0
   };
 }
 
@@ -564,6 +580,46 @@ function onVictory(): void {
 }
 
 // ---------------------------------------------------------------------------
+// SubQ Harness banner + OST track label
+// ---------------------------------------------------------------------------
+
+let harnessBannerTimer: number | null = null;
+
+function syncSnapToggles(checked: boolean): void {
+  els.setupSnapToggle.checked = checked;
+  els.settingsSnapToggle.checked = checked;
+}
+
+function showHarnessBanner(directive: HarnessDirective): void {
+  els.harnessSource.textContent =
+    directive.source === 'savant-live'
+      ? 'SUBQ HARNESS [LIVE SAVANT]'
+      : 'SUBQ HARNESS [SIM]';
+  els.harnessFormation.textContent = `FORMATION: ${(directive.formation ?? 'phalanx').toUpperCase()}`;
+  const taunt = (directive.taunt ?? '').trim();
+  els.harnessTaunt.textContent = taunt ? `“${taunt}”` : '';
+  els.harnessBanner.classList.add('visible');
+  if (harnessBannerTimer !== null) window.clearTimeout(harnessBannerTimer);
+  harnessBannerTimer = window.setTimeout(() => {
+    els.harnessBanner.classList.remove('visible');
+    harnessBannerTimer = null;
+  }, 5200);
+}
+
+function hideHarnessBanner(): void {
+  if (harnessBannerTimer !== null) {
+    window.clearTimeout(harnessBannerTimer);
+    harnessBannerTimer = null;
+  }
+  els.harnessBanner.classList.remove('visible');
+}
+
+function syncOstTrackLabel(): void {
+  const track = engine?.getAudioTrack?.() ?? 'waves';
+  els.ostTrackLabel.textContent = track === 'waves' ? 'OST' : track.toUpperCase();
+}
+
+// ---------------------------------------------------------------------------
 // Keyboard height calibration
 // ---------------------------------------------------------------------------
 
@@ -649,7 +705,11 @@ function closeSettings(): void {
   const key = els.settingsApiKey.value.trim();
   if (key !== getApiKey()) {
     setApiKey(key);
-    engine?.setSubQCredentials(key, lastVerifyResult?.snapAvailable ?? false);
+    engine?.setSubQCredentials(
+      key,
+      lastVerifyResult?.snapAvailable ?? false,
+      lastVerifyResult?.savantAvailable ?? false
+    );
     applyVerifyResultToChips(
       lastVerifyResult ?? {
         ok: false, status: 'offline', httpStatus: null,
@@ -770,17 +830,49 @@ function boot(): void {
       tryLaunch(lang);
     },
     onGameOver,
-    onVictory
+    onVictory,
+    onHarnessDirective: (directive: HarnessDirective) => {
+      showHarnessBanner(directive);
+    },
+    onBossTrack: () => {
+      syncOstTrackLabel();
+    }
   };
   engine = createGameEngine(config);
   engine.setGameMode(selectedMode);
   engine.setNickname(savedNick || 'ANON');
   engine.setTheme(currentTheme);
   engine.setKeyboardMode(kbd.getMode());
-  engine.setSubQCredentials(getApiKey(), lastVerifyResult?.snapAvailable ?? false);
+  engine.setSubQCredentials(
+    getApiKey(),
+    lastVerifyResult?.snapAvailable ?? false,
+    lastVerifyResult?.savantAvailable ?? false
+  );
 
   // Initial keyboard mode (touch -> docked)
   applyKbdMode(isTouchDevice ? 'docked' : 'native');
+
+  // Snap Word Check — strictly opt-in, OFF by default (persisted).
+  const snapOn = loadSnapEnabled();
+  syncSnapToggles(snapOn);
+  engine.setSnapEnabled(snapOn);
+  const onSnapToggle = () => {
+    const on = els.setupSnapToggle.checked || els.settingsSnapToggle.checked;
+    syncSnapToggles(on);
+    engine?.setSnapEnabled(on);
+  };
+  els.setupSnapToggle.addEventListener('change', () => {
+    syncSnapToggles(els.setupSnapToggle.checked);
+    onSnapToggle();
+  });
+  els.settingsSnapToggle.addEventListener('change', () => {
+    syncSnapToggles(els.settingsSnapToggle.checked);
+    onSnapToggle();
+  });
+
+  // OST track label + harness banner reset
+  syncOstTrackLabel();
+  hideHarnessBanner();
 
   wireDebugButtons();
 
@@ -914,6 +1006,7 @@ function boot(): void {
   els.btnOst.addEventListener('click', () => {
     const on = audioEngine.toggleOST();
     els.btnOst.classList.toggle('active', on);
+    syncOstTrackLabel();
   });
 
   els.btnTheme.addEventListener('click', () => {
@@ -1036,7 +1129,16 @@ const debugTarget = {
   },
   triggerGameOver: () => engine?.triggerGameOver(),
   fastForwardBossTimer: (sec: number) => engine?.fastForwardBossTimer(sec),
-  getCanvasStats: () => engine?.getCanvasStats() ?? null
+  getCanvasStats: () => engine?.getCanvasStats() ?? null,
+  getHarnessStats: () => engine?.getHarnessStats() ?? null,
+  getAudioTrack: () => engine?.getAudioTrack() ?? null,
+  clearWave: () => engine?.clearWave(),
+  debugSpawnDirective: (specialWords: string[], formation?: 'phalanx' | 'pincer' | 'swarm' | 'fortress' | 'chevron') =>
+    engine?.debugSpawnDirective(specialWords, formation),
+  setSnapEnabled: (v: boolean) => {
+    syncSnapToggles(v);
+    engine?.setSnapEnabled(v);
+  }
 };
 
 (window as unknown as { __SUBQ_DEBUG__?: typeof debugTarget }).__SUBQ_DEBUG__ = debugTarget;

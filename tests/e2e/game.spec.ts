@@ -23,6 +23,7 @@ type DebugState = {
   wave: number;
   runTime: number;
   invadersCount: number;
+  invadersTotal?: number;
   wordCount: number;
   lang: string;
   keyboardMode: string;
@@ -50,6 +51,11 @@ type DebugState = {
   snapQuality: number | null;
   snapBoostT: number;
   snapSpamWarnT: number;
+  snapEnabled?: boolean;
+  totalDuplicatedWords?: number;
+  waveWordBufferLen?: number;
+  harnessPending?: boolean;
+  activeBossTrack?: string | null;
   savantResult: { fallback: boolean; model: string } | null;
   canvas: {
     width: number;
@@ -81,6 +87,20 @@ declare global {
       triggerGameOver(): void;
       fastForwardBossTimer(sec: number): void;
       getCanvasStats(): DebugState['canvas'];
+      getHarnessStats(): {
+        harnessWavesCompleted: number;
+        totalDuplicatedWords: number;
+        waveWordBufferLen: number;
+        lastDirective: { formation?: string; taunt?: string; source?: string } | null;
+        harnessPending: boolean;
+      };
+      getAudioTrack(): string;
+      clearWave(): void;
+      debugSpawnDirective(
+        specialWords: string[],
+        formation?: 'phalanx' | 'pincer' | 'swarm' | 'fortress' | 'chevron'
+      ): void;
+      setSnapEnabled(v: boolean): void;
     };
   }
 }
@@ -238,14 +258,17 @@ interface MockSubqOptions {
   modelsBody?: unknown;
   snapHandler?: (body: Record<string, unknown>) => { status?: number; json: unknown };
   savantHandler?: (body: Record<string, unknown>) => { status?: number; json: unknown };
+  harnessHandler?: (body: Record<string, unknown>) => { status?: number; json: unknown };
 }
 
 async function mockSubqApi(page: Page, opts: MockSubqOptions = {}): Promise<{
   snapRequests: Record<string, unknown>[];
   savantRequests: Record<string, unknown>[];
+  harnessRequests: Record<string, unknown>[];
 }> {
   const snapRequests: Record<string, unknown>[] = [];
   const savantRequests: Record<string, unknown>[] = [];
+  const harnessRequests: Record<string, unknown>[] = [];
 
   await page.route('**/v1/models', (route: Route) => {
     const status = opts.modelsStatus ?? 200;
@@ -296,6 +319,44 @@ async function mockSubqApi(page: Page, opts: MockSubqOptions = {}): Promise<{
     } catch {
       /* ignore */
     }
+    // Harness wave requests carry a JSON user payload with `wave_number`;
+    // Savant black-box verdicts do not. Route them to separate buckets.
+    const msgs = body.messages as { role?: string; content?: unknown }[] | undefined;
+    const userContent = typeof msgs?.[1]?.content === 'string' ? msgs[1].content : '';
+    let isHarness = false;
+    try {
+      isHarness = typeof JSON.parse(userContent)?.wave_number === 'number';
+    } catch {
+      /* not json */
+    }
+    if (isHarness) {
+      harnessRequests.push(body);
+      const res = opts.harnessHandler
+        ? opts.harnessHandler(body)
+        : {
+            json: {
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      taunt: 'SIM HARNESS: HOLD STILL.',
+                      formation: 'phalanx',
+                      special_words: ['VORTEX'],
+                      speed_bonus: 1.05
+                    })
+                  }
+                }
+              ],
+              usage: { prompt_tokens: 90, completion_tokens: 20, total_tokens: 110 }
+            }
+          };
+      route.fulfill({
+        status: res.status ?? 200,
+        contentType: 'application/json',
+        body: JSON.stringify(res.json)
+      });
+      return;
+    }
     savantRequests.push(body);
     const res = opts.savantHandler
       ? opts.savantHandler(body)
@@ -322,7 +383,7 @@ async function mockSubqApi(page: Page, opts: MockSubqOptions = {}): Promise<{
     });
   });
 
-  return { snapRequests, savantRequests };
+  return { snapRequests, savantRequests, harnessRequests };
 }
 
 async function verifyKeyInHangar(page: Page, key = 'subq_test_valid_key'): Promise<void> {
@@ -554,6 +615,26 @@ test.describe('Stage 4 — E2E', () => {
       .poll(async () => page.locator('#rankMult').textContent(), { timeout: 20_000 })
       .not.toBe('x1');
 
+    // --- Snap Word Check is OFF by default: zero /v1/systemone traffic ---
+    await typeWord(page, 'coherent signal', 'dot');
+    await page.waitForTimeout(2500);
+    expect(mocks.snapRequests.length, 'Snap OFF by default -> 0 systemone requests').toBe(0);
+    const sSnapOff = await state(page);
+    expect(sSnapOff.snapEnabled).toBe(false);
+    await expect(page.locator('#snapStatusPill')).toContainText(/SNAP OFF|SAVANT LIVE/, {
+      timeout: 5_000
+    });
+
+    // Enable Snap via the synced settings toggle -> live judge traffic resumes.
+    await page.click('#btnPilotSettings');
+    await expect(page.locator('#settingsOverlay')).toHaveClass(/active/);
+    await expect(page.locator('#settingsSnapToggle')).not.toBeChecked();
+    await page.locator('#settingsSnapToggle').check();
+    await expect(page.locator('#setupSnapToggle')).toBeChecked(); // synced
+    await page.click('#btnSettingsClose');
+    await waitForMode(page, 'playing');
+    expect((await state(page)).snapEnabled).toBe(true);
+
     // Live SubQ Snap calls — sentence finisher forces immediate flush
     await typeWord(page, 'coherent signal', 'dot');
     await expect
@@ -719,6 +800,17 @@ test.describe('Stage 4 — E2E', () => {
       expect(sBoss.boss?.id).toBe(bossId);
       expect(sBoss.canvas.renderedBoss).toBe(1);
 
+      // v2.0: each boss owns a distinct OST track + HUD label.
+      await expect
+        .poll(() => page.evaluate(() => window.__SUBQ_DEBUG__?.getAudioTrack() ?? null), {
+          timeout: 5_000
+        })
+        .toBe(bossId);
+      await expect(page.locator('#ostTrackLabel')).toHaveText(bossId.toUpperCase(), {
+        timeout: 5_000
+      });
+      expect(sBoss.activeBossTrack).toBe(bossId);
+
       // Strict <=120s ceiling sanity: pacing label exists
       expect(sBoss.boss?.phaseLabel).toBeTruthy();
 
@@ -726,8 +818,21 @@ test.describe('Stage 4 — E2E', () => {
 
       const sDone = await state(page);
       expect(sDone.bossesDefeated).toContain(bossId);
+      // Track returns to the waves theme after the boss dies.
+      await expect
+        .poll(() => page.evaluate(() => window.__SUBQ_DEBUG__?.getAudioTrack() ?? null), {
+          timeout: 5_000
+        })
+        .toBe('waves');
+      await expect(page.locator('#ostTrackLabel')).toHaveText('OST', { timeout: 5_000 });
       if (bossId === 'subq') {
-        // SubQ death triggers warp outro -> callsign/victory flow
+        // 1.9M gate cleared — NO instant victory: run continues to 4M.
+        await expect
+          .poll(async () => (await state(page)).boss, { timeout: 10_000 })
+          .toBeNull();
+        expect((await state(page)).runMode).toBe('playing');
+        // Crossing 4,000,000 after SubQ triggers the warp outro.
+        await page.evaluate(() => window.__SUBQ_DEBUG__?.setTokens(4_000_000));
         await expect
           .poll(async () => (await state(page)).runMode, { timeout: 15_000 })
           .toMatch(/outro|callsign/);
@@ -1044,6 +1149,189 @@ test.describe('Stage 4 — E2E', () => {
     await mobCtx.close();
 
     void mocks;
+    expect(errors).toEqual([]);
+  });
+
+  test('8. TRUE 4M Harness exchange: wave clear -> POST /v1/chat/completions -> banner + tokens', async ({
+    page
+  }) => {
+    test.setTimeout(90_000);
+    const errors = watchPage(page);
+    const mocks = await mockSubqApi(page, {
+      harnessHandler: () => ({
+        json: {
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  taunt: 'PILOT ANON FEARS MY WAVE',
+                  formation: 'pincer',
+                  special_words: ['VORTEX', 'ICE'],
+                  speed_bonus: 1.2
+                })
+              }
+            }
+          ],
+          usage: { prompt_tokens: 140, completion_tokens: 30, total_tokens: 170 }
+        }
+      })
+    });
+
+    await gotoHangar(page);
+    await page.click('#modeCardTrue4m');
+    await setNickname(page, 'HARNESS');
+    await verifyKeyInHangar(page);
+    await expect(page.locator('#keyStatusMsg')).toContainText('SUBQ LIVE', { timeout: 10_000 });
+    await launchViaButton(page);
+
+    const s0 = await state(page);
+    expect(s0.gameMode).toBe('true4m');
+    await expectLivePlayfield(page);
+
+    // Type a real word so the wave transcript is non-empty.
+    await typeWord(page, 'cats');
+    await expect
+      .poll(async () => (await state(page)).realTokens, { timeout: 10_000 })
+      .toBeGreaterThan(0);
+
+    const tokensBefore = (await state(page)).tokens;
+    const h0 = await page.evaluate(() => window.__SUBQ_DEBUG__?.getHarnessStats());
+    expect(h0?.harnessWavesCompleted ?? 0).toBe(0);
+
+    // Clear the wave -> Harness exchange fires.
+    await page.evaluate(() => window.__SUBQ_DEBUG__?.clearWave());
+
+    // The accumulated wave transcript is POSTed to /v1/chat/completions.
+    await expect
+      .poll(() => mocks.harnessRequests.length, { timeout: 20_000 })
+      .toBeGreaterThan(0);
+    const hReq = mocks.harnessRequests[0];
+    const hMsgs = hReq.messages as { role?: string; content?: string }[];
+    const payload = JSON.parse(hMsgs[1].content ?? '{}') as Record<string, unknown>;
+    expect(payload.wave_number).toBe(1);
+    expect(payload.next_wave_number).toBe(2);
+    expect(payload.mode).toBe('true4m');
+    expect(payload.wave_words_transcript).toContain('cats');
+
+    // Directive applied: harness wave counted, banner shown, wave 2 spawns.
+    await expect
+      .poll(
+        async () => (await page.evaluate(() => window.__SUBQ_DEBUG__?.getHarnessStats()))
+          ?.harnessWavesCompleted,
+        { timeout: 15_000 }
+      )
+      .toBe(1);
+    const h1 = await page.evaluate(() => window.__SUBQ_DEBUG__?.getHarnessStats());
+    expect(h1?.lastDirective?.formation).toBe('pincer');
+    expect(h1?.lastDirective?.source).toBe('savant-live');
+
+    await expect(page.locator('#harnessBanner')).toHaveClass(/visible/, { timeout: 5_000 });
+    await expect(page.locator('#harnessSource')).toContainText('LIVE SAVANT');
+    await expect(page.locator('#harnessFormation')).toContainText('PINCER');
+    await expect(page.locator('#harnessTaunt')).toContainText('FEARS MY WAVE');
+
+    // TRUE 4M: the wave context exchange pays real tokens toward 4M.
+    await expect
+      .poll(async () => (await state(page)).tokens, { timeout: 10_000 })
+      .toBeGreaterThan(tokensBefore);
+    const sEnd = await state(page);
+    expect(sEnd.wave).toBe(2);
+    expect(sEnd.invadersCount).toBeGreaterThan(0);
+
+    // FX screenshot: wave 2 has VORTEX/ICE word enemies — fire VORTEX for
+    // the swirl + multi-kill chips while the Harness banner is still up.
+    await typeWord(page, 'vortex');
+    await page.waitForTimeout(700);
+    await page.screenshot({ path: join(SHOTS_DIR, 'gameplay-fx-desktop.png') });
+
+    expect(errors).toEqual([]);
+  });
+
+  test('9. Special-word multi-kill duplicates the word K times into the wave buffer', async ({
+    page
+  }) => {
+    const errors = watchPage(page);
+
+    await gotoHangar(page);
+    await setNickname(page, 'MULTIDUP');
+    await launchViaButton(page);
+    await expectLivePlayfield(page);
+
+    // Force a directive wave whose priority word is FIRE (explosion FX).
+    await page.evaluate(() =>
+      window.__SUBQ_DEBUG__?.debugSpawnDirective(['FIRE'], 'phalanx')
+    );
+    await expect
+      .poll(async () => (await state(page)).invadersCount, { timeout: 5_000 })
+      .toBeGreaterThan(0);
+
+    const dupBefore = (await page.evaluate(() =>
+      window.__SUBQ_DEBUG__?.getHarnessStats()
+    ))?.totalDuplicatedWords ?? 0;
+
+    // FIRE the spec word: word enemy + AoE kills = K total kills -> K dupes.
+    await typeWord(page, 'fire');
+    await expect
+      .poll(
+        async () =>
+          (await page.evaluate(() => window.__SUBQ_DEBUG__?.getHarnessStats()))
+            ?.totalDuplicatedWords ?? 0,
+        { timeout: 15_000 }
+      )
+      .toBeGreaterThan(dupBefore);
+
+    const hs = await page.evaluate(() => window.__SUBQ_DEBUG__?.getHarnessStats());
+    const sNow = await state(page);
+    expect(hs?.totalDuplicatedWords ?? 0).toBeGreaterThanOrEqual(dupBefore + 1);
+    expect(sNow.totalDuplicatedWords ?? 0).toBe(hs?.totalDuplicatedWords ?? 0);
+    expect(sNow.waveWordBufferLen ?? 0).toBeGreaterThan(0);
+    await expect(page.locator('#arcadeToast')).toContainText('DUPES', { timeout: 5_000 });
+
+    expect(errors).toEqual([]);
+  });
+
+  test('10. Desktop formation scales with tokens/waves (<=48) at lively speed', async ({
+    page
+  }) => {
+    const errors = watchPage(page);
+
+    await gotoHangar(page);
+    await setNickname(page, 'SWARM');
+    await launchViaButton(page);
+    await expectLivePlayfield(page);
+
+    const w1 = await state(page);
+    const baseCount = w1.invadersTotal ?? 0;
+    expect(baseCount).toBeGreaterThan(0);
+    expect(baseCount).toBeLessThanOrEqual(48);
+
+    // Push tokens near (but below) the 1M boss gate, then clear the wave:
+    // the Harness-spawned next wave must be noticeably larger on desktop.
+    await page.evaluate(() => window.__SUBQ_DEBUG__?.setTokens(900_000));
+    await page.evaluate(() => window.__SUBQ_DEBUG__?.clearWave());
+
+    await expect
+      .poll(
+        async () => {
+          const s = await state(page);
+          return s.wave === 2 && !s.boss ? s.invadersTotal : 0;
+        },
+        { timeout: 20_000 }
+      )
+      .toBeGreaterThan(baseCount);
+
+    const s2 = await state(page);
+    expect(s2.invadersTotal ?? 0).toBeLessThanOrEqual(48);
+    expect(s2.boss).toBeNull(); // 900K stays below the 1M Opus gate
+
+    // Lively desktop speed: the formation visibly drifts horizontally.
+    const x0 = (await state(page)).canvas.invaderMinX;
+    await page.waitForTimeout(600);
+    const x1 = (await state(page)).canvas.invaderMinX;
+    expect(x0).not.toBeNull();
+    expect(x1).not.toBeNull();
+    expect(Math.abs((x1 ?? 0) - (x0 ?? 0))).toBeGreaterThan(4);
+
     expect(errors).toEqual([]);
   });
 });

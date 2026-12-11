@@ -50,7 +50,7 @@
             <div id="debugActions" class="debug-actions debug-only" aria-label="Debug actions">
               <button id="btnBossSol" class="pill-btn boss-sol" type="button" title="Jump to 512K GPT 6.2 Sol Boss">512K SOL</button>
               <button id="btnBossOpus" class="pill-btn boss-opus" type="button" title="Jump to 1M Opus 5.5 Boss">1M OPUS</button>
-              <button id="btnBossSubq" class="pill-btn boss-subq" type="button" title="Jump to 4M SubQ Final Boss">4M SUBQ</button>
+              <button id="btnBossSubq" class="pill-btn boss-subq" type="button" title="Jump to 1.9M SubQ Boss">1.9M SUBQ</button>
               <button id="btnOutro" class="pill-btn accent" type="button" title="Preview 128K to 4M Warp Outro">OUTRO</button>
               <button id="btnCert" class="pill-btn" type="button" title="Preview 1200x675 PNG Certificate">CERT</button>
               <button id="btnAdd500k" class="pill-btn boss-sol" type="button" title="Add 500K tokens for testing">+500K</button>
@@ -62,7 +62,7 @@
               <span class="eq-bars" id="eqBars">
                 <span class="eq-bar"></span><span class="eq-bar"></span><span class="eq-bar"></span><span class="eq-bar"></span>
               </span>
-              <span>OST</span>
+              <span id="ostTrackLabel">OST</span>
             </button>
             <button id="btnTheme" class="pill-btn" type="button" title="Toggle Obsidian / Paper Theme">OBS</button>
           </div>
@@ -127,6 +127,12 @@
         <canvas id="gameCanvas"></canvas>
         <div id="breachVignette" class="breach-vignette"></div>
         <div id="arcadeToast" class="arcade-toast" role="status">READY</div>
+        <div id="harnessBanner" class="harness-banner" hidden>
+          <span class="hb-tag">SUBQ HARNESS</span>
+          <span id="harnessSource" class="hb-source">[SIM]</span>
+          <span id="harnessFormation" class="hb-formation">PHALANX</span>
+          <span id="harnessTaunt" class="hb-taunt"></span>
+        </div>
 
         <div id="prestartOverlay" class="prestart-overlay active">
           <div class="prestart-card">
@@ -161,6 +167,10 @@
                 <span id="chipSnapStatus" class="status-chip demo">SNAP: DEMO</span>
                 <span id="chipSavantStatus" class="status-chip demo">SAVANT: DEMO</span>
               </div>
+              <label class="snap-toggle-row" for="setupSnapToggle">
+                <input id="setupSnapToggle" type="checkbox" />
+                <span class="snap-toggle-label">SubQ Snap real-time word check <b>(OFF by default)</b></span>
+              </label>
               <p class="privacy-note">Your key stays in this browser's localStorage and is sent only to api.subq.ai for Snap judging and the Savant verdict. No key? Launch the offline demo.</p>
             </div>
 
@@ -170,22 +180,22 @@
                 <button id="modeCardLite" class="mode-card selected" data-mode="lite" type="button" aria-pressed="true">
                   <div class="mode-kicker">ARCADE SPEEDRUN</div>
                   <div class="mode-title">LITE MODE</div>
-                  <div class="mode-desc">DMC ranks x1 → x1000 drive a 3–4 minute 4M-token speedrun with boss milestones.</div>
+                  <div class="mode-desc">~5 min Arcade Speedrun · DMC x1..x1000 · Bosses 512K / 1M / 1.9M</div>
                   <div class="tag-list">
                     <span class="feature-tag accent">x1..x1000</span>
-                    <span class="feature-tag">3–4 MIN</span>
-                    <span class="feature-tag warn">512K / 1M / 4M</span>
+                    <span class="feature-tag">~5 MIN</span>
+                    <span class="feature-tag warn">512K / 1M / 1.9M</span>
                   </div>
                 </button>
                 <button id="modeCardTrue4m" class="mode-card" data-mode="true4m" type="button" aria-pressed="false">
-                  <div class="mode-kicker">HARDCORE MARATHON</div>
+                  <div class="mode-kicker">HARNESS MARATHON</div>
                   <div class="mode-title">TRUE 4M</div>
-                  <div class="mode-desc">Real typed tokens only — no multipliers, paste blocked, auto-saved checkpoint.</div>
+                  <div class="mode-desc">15–20 min SubQ Harness Opponent · Spec-Word xK Duplication · Bosses 512K / 1M / 1.9M</div>
                   <div class="tag-list">
                     <span class="feature-tag accent">REAL x1</span>
                     <span class="feature-tag">NO MULTIPLIERS</span>
                     <span class="feature-tag warn">AUTO-SAVED</span>
-                    <span class="feature-tag">≤2M BOSSES</span>
+                    <span class="feature-tag">HARNESS AI</span>
                   </div>
                 </button>
               </div>
@@ -228,7 +238,7 @@
             <div class="boss-preview-strip">
               <div class="boss-chip" style="color:var(--gold);">512K · GPT 6.2 SOL</div>
               <div class="boss-chip" style="color:var(--orange);">1M · OPUS 5.5</div>
-              <div class="boss-chip" style="color:var(--magenta);">4M · SUBQ</div>
+              <div class="boss-chip" style="color:var(--magenta);">1.9M · SUBQ</div>
             </div>
           </div>
         </div>
@@ -314,6 +324,10 @@
             <span id="settingsSnapChip" class="status-chip demo">SNAP: DEMO</span>
             <span id="settingsSavantChip" class="status-chip demo">SAVANT: DEMO</span>
           </div>
+          <label class="snap-toggle-row" for="settingsSnapToggle">
+            <input id="settingsSnapToggle" type="checkbox" />
+            <span class="snap-toggle-label">SubQ Snap real-time word check <b>(OFF by default)</b></span>
+          </label>
           <p class="privacy-note">No key? The game still runs in honest OFFLINE DEMO mode with local heuristics and a local certificate verdict fallback.</p>
         </div>
 

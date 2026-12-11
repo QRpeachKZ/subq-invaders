@@ -711,3 +711,318 @@ export async function analyzeBlackBoxWithSavant(
     error: null
   };
 }
+
+// ---------------------------------------------------------------------------
+// 5. SubQ Harness — hostile wave opponent brain (live Savant or local sim)
+// ---------------------------------------------------------------------------
+
+export type HarnessFormation = 'phalanx' | 'pincer' | 'swarm' | 'fortress' | 'chevron';
+
+export interface HarnessWaveRequest {
+  waveNumber: number;
+  nextWaveNumber: number;
+  mode: GameMode;
+  lang: 'en' | 'ru';
+  nickname: string;
+  waveWords: string[];
+  duplicatedSpecWords: string[];
+  enemiesKilled: number;
+  currentTokens: number;
+  targetTokens: number;
+  recentHistorySummary: string;
+}
+
+export interface HarnessWaveResponse {
+  taunt: string;
+  formation: HarnessFormation;
+  specialWords: string[];
+  speedBonus: number;
+  source: 'savant-live' | 'harness-sim';
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  latencyMs: number;
+  waveNumber: number;
+}
+
+const HARNESS_TIMEOUT_MS = 6_500;
+const HARNESS_MODEL = 'subq-savant-latest';
+const HARNESS_SIM_MODEL = 'harness-sim-local-v1';
+
+const HARNESS_FORMATIONS: readonly HarnessFormation[] = [
+  'phalanx',
+  'pincer',
+  'swarm',
+  'phalanx',
+  'fortress',
+  'chevron',
+  'swarm'
+];
+
+const HARNESS_SPECIAL_WORDS: Record<'en' | 'ru', string[]> = {
+  en: [
+    'OVERDRIVE',
+    'SINGULARITY',
+    'NOVA',
+    'PHOTON',
+    'VORTEX',
+    'RAPIDFIRE',
+    'NANOSWARM',
+    'FLUX',
+    'QUANTUM',
+    'ZENITH'
+  ],
+  ru: [
+    'СВЕРХСВЕТ',
+    'СИНГУЛЯРНОСТЬ',
+    'ВИХРЬ',
+    'ФОТОН',
+    'ИМПУЛЬС',
+    'КВАНТ',
+    'ШТОРМ',
+    'ЗЕНИТ',
+    'ПУЛЬСАР',
+    'ГИПЕРДРАЙВ'
+  ]
+};
+
+const HARNESS_TAUNTS: Record<'en' | 'ru', string[]> = {
+  en: [
+    'The Harness has read your transmissions, {nick}. "{word}" will not save you twice.',
+    'Wave {wave} incoming. I saw "{word}" in your log — expect company.',
+    'You typed "{word}"? Cute. The arena remembers every word.',
+    'Hostile directive locked: your favorite word "{word}" is now a target.',
+    'The SubQ Harness salutes pilot {nick}. "{word}" was a nice warmup.'
+  ],
+  ru: [
+    'Арена прочитала твои передачи, {nick}. «{word}» второй раз не спасёт.',
+    'Волна {wave} идёт. Я видел «{word}» в твоём журнале — жди гостей.',
+    'Ты напечатал «{word}»? Милота. Арена помнит каждое слово.',
+    'Враждебная директива: твоё любимое слово «{word}» теперь под прицелом.',
+    'Харнес SubQ салютует пилоту {nick}. «{word}» было хорошей разминкой.'
+  ]
+};
+
+function pickHarnessWord(req: HarnessWaveRequest): string | null {
+  const pool = [...req.waveWords, ...req.duplicatedSpecWords]
+    .map((w) => String(w).trim())
+    .filter(Boolean);
+  if (pool.length === 0) return null;
+  const idx = Math.abs((req.waveNumber * 31 + pool.length * 7) % pool.length);
+  return pool[idx];
+}
+
+function pickHarnessFormation(waveNumber: number): HarnessFormation {
+  const w = Math.max(0, waveNumber);
+  // Rotation: early waves favor phalanx/pincer, mid waves swarm,
+  // late waves cycle fortress/chevron for spectacle.
+  if (w <= 2) return HARNESS_FORMATIONS[w % 2 === 0 ? 0 : 1];
+  if (w <= 5) return 'swarm';
+  const late = HARNESS_FORMATIONS.slice(3);
+  return late[(w + Math.floor(w / 4)) % late.length];
+}
+
+function pickHarnessSpecialWords(req: HarnessWaveRequest, count: number): string[] {
+  const lang = req.lang === 'ru' ? 'ru' : 'en';
+  const pool = HARNESS_SPECIAL_WORDS[lang];
+  const used = new Set(
+    [...req.waveWords, ...req.duplicatedSpecWords]
+      .map((w) => w.trim().toUpperCase())
+  );
+  const picks: string[] = [];
+  let seed = Math.abs(req.waveNumber * 17 + req.nextWaveNumber * 5 + (req.enemiesKilled % 13));
+  for (let tries = 0; tries < pool.length * 4 && picks.length < count; tries++) {
+    const candidate = pool[seed % pool.length];
+    seed = (seed * 31 + 11) % 100000;
+    if (!picks.includes(candidate) && !used.has(candidate)) picks.push(candidate);
+  }
+  // Fallback if filtering starved the pool
+  for (let i = 0; i < pool.length && picks.length < count; i++) {
+    if (!picks.includes(pool[i])) picks.push(pool[i]);
+  }
+  return picks.slice(0, count);
+}
+
+function simSpeedBonus(waveNumber: number, mode: GameMode): number {
+  // Deterministic 1.00..1.25, slightly hotter in true4m late waves.
+  const base = ((waveNumber * 37) % 26) / 100;
+  const modeKick = mode === 'true4m' && waveNumber >= 8 ? 0.03 : 0;
+  return Math.min(1.25, Math.max(1.0, 1 + base + modeKick));
+}
+
+/**
+ * Smart, punchy local opponent simulator used when offline/demo or if
+ * Savant times out / returns 401/403/network error. Quotes one of the
+ * player's actual words, rotates formations by wave, picks thematic
+ * special words — and never touches (or leaks) the API key.
+ */
+export function buildSimulatedHarnessWave(req: HarnessWaveRequest): HarnessWaveResponse {
+  const wave = Math.max(1, req.waveNumber || 1);
+  const nick = (req.nickname || 'ACE_PILOT').toUpperCase().replace(/[^A-Z0-9_-]/g, '') || 'ACE_PILOT';
+  const playerWord = pickHarnessWord(req);
+  const templates = req.lang === 'ru' ? HARNESS_TAUNTS.ru : HARNESS_TAUNTS.en;
+  const tpl = templates[(wave + req.enemiesKilled) % templates.length];
+  const taunt = tpl
+    .replace('{nick}', nick)
+    .replace('{wave}', String(req.nextWaveNumber || wave + 1))
+    .replace('{word}', playerWord ?? (req.lang === 'ru' ? 'слово' : 'word'));
+
+  const specialWords = pickHarnessSpecialWords(req, 3);
+
+  return {
+    taunt,
+    formation: pickHarnessFormation(wave),
+    specialWords,
+    speedBonus: simSpeedBonus(wave, req.mode),
+    source: 'harness-sim',
+    model: HARNESS_SIM_MODEL,
+    inputTokens: Math.round(JSON.stringify(req).length / 4),
+    outputTokens: Math.round(taunt.length / 4),
+    latencyMs: 0,
+    waveNumber: req.waveNumber
+  };
+}
+
+const HARNESS_SYSTEM_PROMPT = [
+  'You are the hostile SubQ Arena Harness in the CONTEXTMAXX // 4M arcade game.',
+  'You command the enemy waves arrayed against the pilot. You see the pilot\u2019s',
+  'accumulated wave transcript — every word they typed, including duplicated',
+  'spec-words. Mock them, taunt them, and pick a brutal formation.',
+  'Respond with STRICT JSON only (no markdown, no prose) in this exact shape:',
+  '{"taunt":"1 punchy sentence in the pilot\u2019s language quoting one of their words","formation":"phalanx|pincer|swarm|fortress|chevron","special_words":["UPPER","CASE","WORDS"],"speed_bonus":1.0-1.25}'
+].join(' ');
+
+function parseHarnessLiveResponse(
+  content: string,
+  req: HarnessWaveRequest,
+  latencyMs: number,
+  usage: { input: number; output: number }
+): HarnessWaveResponse | null {
+  const parsed = extractJsonObject(content);
+  const obj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  if (!obj) return null;
+
+  const taunt = typeof obj.taunt === 'string' ? obj.taunt.trim() : '';
+  const formationRaw = typeof obj.formation === 'string' ? obj.formation.trim().toLowerCase() : '';
+  if (!taunt) return null;
+  if (!HARNESS_FORMATIONS.includes(formationRaw as HarnessFormation)) return null;
+
+  const specialRaw = obj.special_words;
+  const specialWords = Array.isArray(specialRaw)
+    ? specialRaw
+        .filter((w): w is string => typeof w === 'string')
+        .map((w) => w.trim().toUpperCase())
+        .filter(Boolean)
+        .slice(0, 6)
+    : [];
+
+  const speedRaw = typeof obj.speed_bonus === 'number' ? obj.speed_bonus : NaN;
+  const speedBonus = Number.isFinite(speedRaw)
+    ? Math.min(1.3, Math.max(0.95, speedRaw))
+    : 1.0;
+
+  return {
+    taunt,
+    formation: formationRaw as HarnessFormation,
+    specialWords,
+    speedBonus,
+    source: 'savant-live',
+    model: HARNESS_MODEL,
+    inputTokens: usage.input,
+    outputTokens: usage.output,
+    latencyMs,
+    waveNumber: req.waveNumber
+  };
+}
+
+/**
+ * Request the next wave's opponent plan from SubQ Savant.
+ * Falls back to buildSimulatedHarnessWave on ANY error, timeout,
+ * auth failure, or invalid response — gameplay never stalls, and the
+ * API key is never leaked into results or error strings.
+ */
+export async function requestNextWaveFromHarness(
+  apiKey: string,
+  req: HarnessWaveRequest
+): Promise<HarnessWaveResponse> {
+  const key = apiKey.trim();
+  if (!key) return buildSimulatedHarnessWave(req);
+
+  const start = Date.now();
+  const userPayload = {
+    wave_number: req.waveNumber,
+    next_wave_number: req.nextWaveNumber,
+    mode: req.mode,
+    lang: req.lang,
+    pilot_nickname: req.nickname,
+    wave_words_transcript: req.waveWords,
+    duplicated_spec_words: req.duplicatedSpecWords,
+    enemies_killed: req.enemiesKilled,
+    current_tokens: req.currentTokens,
+    target_tokens: req.targetTokens,
+    recent_history_summary: req.recentHistorySummary
+  };
+
+  let res: { ok: boolean; status: number; json: unknown; latencyMs: number };
+  try {
+    res = await fetchJson(
+      `${getApiBaseUrl()}/chat/completions`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`
+        },
+        body: JSON.stringify({
+          model: HARNESS_MODEL,
+          messages: [
+            { role: 'system', content: HARNESS_SYSTEM_PROMPT },
+            { role: 'user', content: JSON.stringify(userPayload) }
+          ],
+          reasoning_effort: 'low'
+          // NOTE: intentionally NO temperature and NO max_tokens —
+          // SubQ Savant rejects non-default temperature and reasoning
+          // tokens count toward max_tokens, so small caps yield content:null.
+        })
+      },
+      HARNESS_TIMEOUT_MS
+    );
+  } catch {
+    const sim = buildSimulatedHarnessWave(req);
+    sim.latencyMs = Date.now() - start;
+    return sim;
+  }
+
+  const latencyMs = res.latencyMs || Date.now() - start;
+
+  if (!res.ok || res.status === 401 || res.status === 402 || res.status === 403) {
+    const sim = buildSimulatedHarnessWave(req);
+    sim.latencyMs = latencyMs;
+    return sim;
+  }
+
+  const json = res.json as {
+    choices?: { message?: { content?: unknown } }[];
+    usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
+  } | null;
+  const content = json?.choices?.[0]?.message?.content;
+  const contentStr = typeof content === 'string' ? content : '';
+  if (!contentStr) {
+    const sim = buildSimulatedHarnessWave(req);
+    sim.latencyMs = latencyMs;
+    return sim;
+  }
+
+  const usageRaw = json?.usage ?? {};
+  const usage = {
+    input: typeof usageRaw.prompt_tokens === 'number' ? usageRaw.prompt_tokens : 0,
+    output: typeof usageRaw.completion_tokens === 'number' ? usageRaw.completion_tokens : 0
+  };
+
+  const live = parseHarnessLiveResponse(contentStr, req, latencyMs, usage);
+  if (live) return live;
+
+  const sim = buildSimulatedHarnessWave(req);
+  sim.latencyMs = latencyMs;
+  return sim;
+}

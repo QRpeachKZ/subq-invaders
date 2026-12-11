@@ -11,6 +11,7 @@ const LS_API_KEY = 'subq_invaders_apikey_v1';
 const LS_KBD_HEIGHT = 'subq_invaders_kbd_height_v1';
 const LS_GAME_MODE = 'subq_invaders_game_mode_v1';
 const LS_CHECKPOINT = 'subq_invaders_true4m_save_v1';
+const LS_SNAP_ENABLED = 'subq_invaders_snap_enabled';
 const LS_LEADERBOARD_PREFIX = 'subq_invaders_lb_v1_';
 
 function storage(): Storage | null {
@@ -116,6 +117,18 @@ export function getGameMode(): GameMode {
 
 export function setGameMode(mode: GameMode): void {
   safeSet(LS_GAME_MODE, mode);
+}
+
+// ---------------------------------------------------------------------------
+// Snap toggle (defaults to OFF — Snap judging is opt-in)
+// ---------------------------------------------------------------------------
+
+export function loadSnapEnabled(): boolean {
+  return safeGet(LS_SNAP_ENABLED) === '1';
+}
+
+export function saveSnapEnabled(enabled: boolean): void {
+  safeSet(LS_SNAP_ENABLED, enabled ? '1' : '0');
 }
 
 // ---------------------------------------------------------------------------

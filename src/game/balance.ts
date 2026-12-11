@@ -1,3 +1,4 @@
+import { TARGET_TOKENS } from './constants';
 import { countRealTokens } from './tokenizer';
 import type { GameMode, UpgradeState } from './types';
 
@@ -12,32 +13,108 @@ export interface BossPacingState {
 export type AutoUpgradeType = 'repair' | 'drone' | 'railgun' | 'shield' | 'overdrive';
 
 /**
- * Formation horizontal speed in px/sec (pre-scale).
- * TRUE 4M uses the spec asymptotic cap `16 + 18*(1 - exp(-wave/12))`
- * which converges to 34 — wave 500 or 5000 stays playable.
- * LITE gets an arcade boost on the same asymptote but a hard ceiling
- * so physics never breaks.
+ * Formation horizontal speed in px/sec.
+ * Desktop Danger: speed scales with arena width (`viewportWidth / 520`,
+ * floor 1) so a 1280px desktop arena is genuinely fast and tense while
+ * narrow arenas stay playable. Space Invaders scarcity: as enemies thin
+ * out (`aliveRatio` drops), the survivors accelerate up to +78%.
+ * LITE: `(36 + 34*(1-exp(-w/8)))`, TRUE 4M: `(30 + 32*(1-exp(-w/10)))`,
+ * both capped at `290|245 * max(0.7, scale)`.
+ * Backward compatible: `viewportWidth` defaults to 800, `aliveRatio` to 1.
  */
-export function computeWaveSpeed(wave: number, mode: GameMode, scale: number): number {
+export function computeWaveSpeed(
+  wave: number,
+  mode: GameMode,
+  scale: number,
+  viewportWidth = 800,
+  aliveRatio = 1
+): number {
   const w = Math.max(1, Math.floor(wave));
-  const asymptotic = 16 + 18 * (1 - Math.exp(-w / 12));
-  if (mode === 'true4m') return asymptotic * scale;
-  return Math.min(asymptotic * 1.4, 90) * scale;
+  const widthBoost = Math.max(1, viewportWidth / 520);
+  const scarcityBoost = 1 + (1 - Math.max(0.05, Math.min(1, aliveRatio))) * 0.78;
+  const s = Math.max(0.7, scale);
+  if (mode === 'true4m') {
+    const base = (30 + 32 * (1 - Math.exp(-w / 10))) * widthBoost * scarcityBoost;
+    return Math.min(base, 245 * s);
+  }
+  const base = (36 + 34 * (1 - Math.exp(-w / 8))) * widthBoost * scarcityBoost;
+  return Math.min(base, 290 * s);
 }
 
 /** Vertical descent step applied each time the formation hits an edge. */
 export function computeWaveDescentStep(height: number, mode: GameMode): number {
-  if (mode === 'true4m') return Math.max(8, height * 0.028);
-  return Math.max(10, height * 0.042);
+  if (mode === 'true4m') return Math.max(11, height * 0.042);
+  return Math.max(14, height * 0.056);
+}
+
+/**
+ * Dynamic enemy count scaling. Progress blends token progress
+ * (`tokens / TARGET_TOKENS`) with wave progress (`wave / 36`) so the
+ * formation grows smoothly whether the player is fast or slow.
+ * Desktop (>=760px): 7x3 (21) -> 11 cols x up to 5 rows, hard cap 48,
+ * word enemies 3 -> 7. Mobile/tablet: 5x3 (15) -> 7x4, cap 28,
+ * word enemies 2 -> 5.
+ */
+export function computeWaveFormation(
+  wave: number,
+  tokens: number,
+  viewportWidth: number,
+  mode: GameMode
+): { cols: number; rows: number; wordEnemyCount: number; maxEnemies: number } {
+  void mode; // formation budget is viewport-driven; mode only affects pacing elsewhere
+  const tokenProgress = Math.max(0, Math.min(1, tokens / TARGET_TOKENS));
+  const waveProgress = Math.max(0, Math.min(1, Math.max(1, wave) / 36));
+  const p = Math.max(tokenProgress, waveProgress);
+  const desktop = viewportWidth >= 760;
+
+  let cols: number;
+  let rows: number;
+  let wordEnemyCount: number;
+  let cap: number;
+  if (desktop) {
+    cols = 7 + Math.round(4 * p);
+    rows = 3 + Math.round(2 * p);
+    wordEnemyCount = 3 + Math.round(4 * p);
+    cap = 48;
+  } else {
+    cols = 5 + Math.round(2 * p);
+    rows = 3 + Math.round(p);
+    wordEnemyCount = 2 + Math.round(3 * p);
+    cap = 28;
+  }
+  while (cols * rows > cap && rows > 1) rows--;
+  if (cols * rows > cap) cols = Math.max(1, Math.floor(cap / rows));
+  const maxEnemies = cols * rows;
+  wordEnemyCount = Math.min(wordEnemyCount, maxEnemies);
+  return { cols, rows, wordEnemyCount, maxEnemies };
+}
+
+/**
+ * Special-word multi-kill duplication. When a special word kills K>=1
+ * enemies, returns K copies of the word (clamped 1..60 for array safety)
+ * and the multiplied real-token count (`countRealTokens(word) * K`).
+ */
+export function computeMultiKillDuplication(
+  word: string,
+  killCount: number
+): { duplicatedWords: string[]; addedRealTokens: number; multiplier: number } {
+  const k = Math.max(1, Math.min(60, Math.floor(killCount) || 1));
+  return {
+    duplicatedWords: new Array<string>(k).fill(word),
+    addedRealTokens: countRealTokens(word) * k,
+    multiplier: k
+  };
 }
 
 /**
  * Virtual token reward for killing an invader.
  * HARD RULE: TRUE 4M never awards virtual tokens — returns 0.
- * LITE awards the prototype formula:
- *   base = isWordEnemy ? 1650 : 540, scaled by (1 + railLevel*0.45),
- *   multiplied by DMC rank multiplier and situational bonus.
+ * LITE awards the prototype formula, retuned ~0.62x for the ~5 minute
+ *   pace:   base = isWordEnemy ? 1650 : 540, scaled by (1 + railLevel*0.45),
+ *   multiplied by DMC rank multiplier, situational bonus and PACE_FACTOR.
  */
+export const LITE_PACE_FACTOR = 0.62;
+
 export function computeInvaderTokenGain(
   isWordEnemy: boolean,
   railLevel: number,
@@ -46,7 +123,7 @@ export function computeInvaderTokenGain(
   mode: GameMode
 ): number {
   if (mode === 'true4m') return 0;
-  const base = (isWordEnemy ? 1650 : 540) * (1 + railLevel * 0.45);
+  const base = (isWordEnemy ? 1650 : 540) * (1 + railLevel * 0.45) * LITE_PACE_FACTOR;
   return Math.round(base * rankMult * bonusMult);
 }
 
@@ -60,6 +137,67 @@ export function computeInvaderTokenGain(
 export function computeWordTokenGain(rawWord: string, mode: GameMode): number {
   if (mode === 'true4m') return countRealTokens(rawWord);
   return 0;
+}
+
+// ---------------------------------------------------------------------------
+// SubQ Harness wave token exchange (TRUE 4M pacing)
+// ---------------------------------------------------------------------------
+//
+// Each completed wave sends the player's accumulated wave text — including
+// every K-duplicated special word — plus a growing arena context window to
+// the SubQ Savant, and receives the opponent's next wave directive. The
+// harness "re-reads" ~1% of the accumulated context every turn, so late
+// waves naturally cost more context tokens: a real multi-turn transcript.
+//
+// Calibrated so an active player clearing ~1 wave per 26-30s reaches:
+//   512K @ wave ~7  (~3-4 min), 1.0M @ wave ~12 (~7 min),
+//   1.9M @ wave ~19 (~11-12.5 min), 4.0M @ wave ~30 (~16-19 min incl. bosses).
+
+const HARNESS_ARENA_BASE = 52_000;
+const HARNESS_ARENA_WAVE_SLOPE = 4_400;
+const HARNESS_KILL_BONUS = 90;
+const HARNESS_DUP_FACTOR = 2_200;
+const HARNESS_CONTEXT_REPLAY = 0.01;
+
+export interface HarnessWaveGainParams {
+  wave: number;
+  playerWaveTokens: number;
+  duplicatedBonusTokens: number;
+  enemiesKilled: number;
+  currentTokens: number;
+}
+
+export interface HarnessWaveGain {
+  /** Total tokens this wave's context exchange contributes to the run. */
+  totalWaveContextTokens: number;
+  /** This wave's typed text: raw player tokens + duplicated special-word tokens. */
+  playerPart: number;
+  /** Arena context window + accumulated-context replay + duplicated-word boost. */
+  harnessPart: number;
+}
+
+export function computeHarnessWaveTokenGain(p: HarnessWaveGainParams): HarnessWaveGain {
+  const wave = Math.max(1, Math.floor(p.wave) || 1);
+  const playerWaveTokens = Math.max(0, Math.floor(p.playerWaveTokens) || 0);
+  const duplicatedBonusTokens = Math.max(0, Math.floor(p.duplicatedBonusTokens) || 0);
+  const enemiesKilled = Math.max(0, Math.floor(p.enemiesKilled) || 0);
+  const currentTokens = Math.max(0, Math.floor(p.currentTokens) || 0);
+
+  const playerPart = playerWaveTokens + duplicatedBonusTokens;
+  const arenaContext =
+    HARNESS_ARENA_BASE +
+    wave * HARNESS_ARENA_WAVE_SLOPE +
+    enemiesKilled * HARNESS_KILL_BONUS;
+  const harnessPart =
+    arenaContext +
+    duplicatedBonusTokens * HARNESS_DUP_FACTOR +
+    Math.round(currentTokens * HARNESS_CONTEXT_REPLAY);
+
+  return {
+    totalWaveContextTokens: playerPart + harnessPart,
+    playerPart,
+    harnessPart
+  };
 }
 
 /**

@@ -64,6 +64,14 @@ export function shadeHex(hex: string, factor: number): string {
   return `rgb(${r},${g},${b})`;
 }
 
+export function hexToRgba(hex: string, alpha: number): string {
+  const n = parseInt(hex.replace('#', ''), 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  return `rgba(${r},${g},${b},${Math.max(0, Math.min(1, alpha))})`;
+}
+
 export function formatTime(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
@@ -158,16 +166,38 @@ export function drawSubQShip(ctx: CanvasRenderingContext2D, opts: SubQShipOpts):
     ctx.stroke();
   }
 
+  // Golden aura ring during ALL-CAPS counter flash / overdrive
+  const counterT = opts.counterFlashTimer ?? 0;
+  if (counterT > 0 && alpha === 1) {
+    const auraPulse = 0.5 + 0.5 * Math.sin(t * 18);
+    ctx.save();
+    ctx.strokeStyle = pal.gold;
+    ctx.globalAlpha = (0.4 + auraPulse * 0.45) * Math.min(1, counterT * 2);
+    ctx.lineWidth = 2.4;
+    ctx.shadowColor = pal.gold;
+    ctx.shadowBlur = 12;
+    ctx.beginPath();
+    ctx.arc(0, 0, s * (5.3 + auraPulse * 0.8), 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   // Persistent hexagonal shield dome while BLOCK/DEFEND is armed
   const blockFlash = opts.blockShieldFlash ?? 0;
   if ((opts.blockShieldActive || blockFlash > 0) && alpha === 1) {
     ctx.save();
     const flash = blockFlash > 0;
+    const domeR = s * 6.6;
+    const shimmer = 0.75 + 0.25 * Math.sin(t * 7);
     ctx.strokeStyle = flash ? '#FFFFFF' : pal.emerald;
-    ctx.fillStyle = flash ? 'rgba(255,255,255,0.35)' : 'rgba(16,185,129,0.22)';
+    ctx.fillStyle = flash
+      ? 'rgba(255,255,255,0.35)'
+      : `rgba(16,185,129,${0.16 * shimmer})`;
     ctx.lineWidth = flash ? 4 : 2.8;
+    ctx.shadowColor = flash ? '#FFFFFF' : pal.emerald;
+    ctx.shadowBlur = flash ? 16 : 10 * shimmer;
     ctx.beginPath();
-    const r = s * 6.6;
+    const r = domeR;
     for (let i = 0; i < 6; i++) {
       const ang = (Math.PI / 3) * i - Math.PI / 6;
       const hx = Math.cos(ang) * r;
@@ -178,16 +208,54 @@ export function drawSubQShip(ctx: CanvasRenderingContext2D, opts: SubQShipOpts):
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Honeycomb energy cells inside the dome
+    if (!flash) {
+      ctx.strokeStyle = `rgba(110,231,183,${0.28 * shimmer})`;
+      ctx.lineWidth = 1;
+      const cellR = domeR * 0.52;
+      for (let ring = 0; ring < 2; ring++) {
+        const rr = cellR * (ring === 0 ? 0.55 : 1);
+        const sides = ring === 0 ? 1 : 6;
+        for (let i = 0; i < sides; i++) {
+          const ang = (Math.PI / 3) * i - Math.PI / 6 + ring * 0.5;
+          const cx0 = Math.cos(ang) * rr;
+          const cy0 = Math.sin(ang) * rr;
+          ctx.beginPath();
+          for (let k = 0; k <= 6; k++) {
+            const a2 = (Math.PI / 3) * k - Math.PI / 6;
+            const px = cx0 + Math.cos(a2) * cellR * 0.22;
+            const py = cy0 + Math.sin(a2) * cellR * 0.22;
+            if (k === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.stroke();
+        }
+      }
+    }
     ctx.restore();
   }
 
-  // Thruster glow
+  // Thruster plumes: wide translucent glow + saturated flame + white core
   const flick = 0.75 + Math.sin(t * 28) * 0.25;
-  ctx.fillStyle = accent;
-  ctx.globalAlpha = alpha * 0.75 * flick;
-  ctx.fillRect(-s * 1.1, s * 2.1, s * 0.8, s * 1.6 * flick);
-  ctx.fillRect(s * 0.3, s * 2.1, s * 0.8, s * 1.6 * flick);
-  ctx.globalAlpha = alpha;
+  const plumeLen = s * 1.7 * flick;
+  const nozzles = [-s * 0.72, s * 0.72];
+  for (const nx of nozzles) {
+    // Outer glow
+    ctx.fillStyle = accent;
+    ctx.globalAlpha = alpha * 0.22 * flick;
+    ctx.fillRect(nx - s * 0.55, s * 2.05, s * 1.1, plumeLen + s * 0.4);
+    // Mid flame (cyan / magenta by stage)
+    ctx.globalAlpha = alpha * 0.8 * flick;
+    ctx.fillStyle = accent;
+    ctx.fillRect(nx - s * 0.3, s * 2.05, s * 0.6, plumeLen);
+    // Blazing inner white core
+    ctx.globalAlpha = alpha * 0.95;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(nx - s * 0.11, s * 2.05, s * 0.22, plumeLen * 0.72);
+    ctx.globalAlpha = alpha;
+  }
 
   if (stage >= 2) {
     drawVoxelBlock(ctx, -s * 3.6, s * 0.2, s * 1.6, s * 1.8, depth, wing);
@@ -206,13 +274,36 @@ export function drawSubQShip(ctx: CanvasRenderingContext2D, opts: SubQShipOpts):
   const chargeLen = Math.min(12, opts.chargeLen ?? 0);
   if (chargeLen > 0 && alpha === 1) {
     const r = (2.5 + chargeLen * 0.85) * scale;
+    const coreX = 0;
+    const coreY = -s * 3.2;
+    // Plasma charge core
     ctx.fillStyle = pal.cyan;
     ctx.shadowColor = pal.cyan;
-    ctx.shadowBlur = 14;
+    ctx.shadowBlur = 14 + chargeLen * 2;
     ctx.beginPath();
-    ctx.arc(0, -s * 3.2, r, 0, Math.PI * 2);
+    ctx.arc(coreX, coreY, r, 0, Math.PI * 2);
+    ctx.fill();
+    // Hot white heart
+    ctx.fillStyle = '#FFFFFF';
+    ctx.beginPath();
+    ctx.arc(coreX, coreY, r * 0.45, 0, Math.PI * 2);
     ctx.fill();
     ctx.shadowBlur = 0;
+
+    // Orbiting sparks — count & radius grow with charge
+    const sparkCount = 3 + Math.floor(chargeLen / 2);
+    const orbitR = r + (5 + chargeLen * 0.7) * scale;
+    for (let i = 0; i < sparkCount; i++) {
+      const ang = t * (5 + i * 0.7) + i * 2.4;
+      const sx = coreX + Math.cos(ang) * orbitR;
+      const sy = coreY + Math.sin(ang) * orbitR * 0.55;
+      const tw = 0.5 + 0.5 * Math.sin(t * 22 + i * 1.9);
+      ctx.fillStyle = i % 3 === 0 ? '#FFFFFF' : pal.magenta;
+      ctx.globalAlpha = alpha * (0.45 + tw * 0.55);
+      const ss = (1.1 + tw * 1.4) * scale;
+      ctx.fillRect(sx - ss / 2, sy - ss / 2, ss, ss);
+    }
+    ctx.globalAlpha = alpha;
   }
 
   if (alpha === 1) {
@@ -263,12 +354,94 @@ export function drawVoxelInvader(
   if ((opts.cryoTimer ?? 0) > 0) baseColor = '#38BDF8';
   else if (inDanger && Math.floor(time * 10) % 2 === 0) baseColor = '#EF4444';
 
+  const cryo = (opts.cryoTimer ?? 0) > 0;
+  const hitFlash = (inv.hitT ?? 0) > 0;
+  const cellColor = hitFlash ? '#FFFFFF' : baseColor;
+
+  // Pulsing neon outline glow so [WORD] enemies pop immediately
+  if (inv.wordObj) {
+    const pulse = 0.4 + 0.35 * Math.sin(time * 6);
+    ctx.save();
+    ctx.strokeStyle = inv.wordObj.color;
+    ctx.globalAlpha = pulse;
+    ctx.lineWidth = Math.max(1, 1.6 * scale);
+    ctx.shadowColor = inv.wordObj.color;
+    ctx.shadowBlur = 8 * scale;
+    ctx.beginPath();
+    ctx.roundRect(
+      bx - 5 * scale,
+      by - 5 * scale,
+      cols * vSize + 10 * scale,
+      rows * vSize + 10 * scale,
+      6 * scale
+    );
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Voxel body — word enemies get a per-block neon shadow glow
+  ctx.save();
+  if (inv.wordObj) {
+    ctx.shadowColor = inv.wordObj.color;
+    ctx.shadowBlur = (5 + 3 * Math.sin(time * 6)) * scale;
+  }
   for (let r = 0; r < rows; r++) {
     for (let col = 0; col < cols; col++) {
       if (mat[r][col] === '1') {
-        drawVoxelBlock(ctx, bx + col * vSize, by + r * vSize, vSize - 0.5, vSize - 0.5, depth, baseColor);
+        drawVoxelBlock(ctx, bx + col * vSize, by + r * vSize, vSize - 0.5, vSize - 0.5, depth, cellColor);
       }
     }
+  }
+  ctx.restore();
+
+  // White hit-flash overlay pass (on top of the body, under cryo shell)
+  if (hitFlash && !cryo) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(0.55, (inv.hitT ?? 0) * 6);
+    ctx.fillStyle = '#FFFFFF';
+    for (let r = 0; r < rows; r++) {
+      for (let col = 0; col < cols; col++) {
+        if (mat[r][col] === '1') {
+          ctx.fillRect(bx + col * vSize, by + r * vSize, vSize - 0.5, vSize - 0.5);
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  // Crystalline ice-shell overlay + frost glints while cryo-frozen
+  if (cryo) {
+    ctx.save();
+    const pad = 6 * scale;
+    const shellPulse = 0.7 + 0.3 * Math.sin(time * 5);
+    ctx.fillStyle = `rgba(186,230,253,${0.16 * shellPulse})`;
+    ctx.strokeStyle = '#BAE6FD';
+    ctx.lineWidth = Math.max(1, 1.8 * scale);
+    ctx.shadowColor = '#7DD3FC';
+    ctx.shadowBlur = 10 * scale;
+    ctx.beginPath();
+    ctx.roundRect(bx - pad, by - pad, cols * vSize + pad * 2, rows * vSize + pad * 2, 8 * scale);
+    ctx.fill();
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Frost glints — deterministic sparkle cross positions
+    for (let k = 0; k < 6; k++) {
+      const gx = bx + (((k * 37 + 11) % 100) / 100) * cols * vSize;
+      const gy = by + (((k * 53 + 7) % 100) / 100) * rows * vSize;
+      const tw = 0.5 + 0.5 * Math.sin(time * 9 + k * 2.1);
+      ctx.globalAlpha = 0.3 + tw * 0.6;
+      ctx.strokeStyle = '#E0F2FE';
+      ctx.lineWidth = Math.max(0.8, 1.1 * scale);
+      const gs = (1.8 + tw * 2.2) * scale;
+      ctx.beginPath();
+      ctx.moveTo(gx - gs, gy);
+      ctx.lineTo(gx + gs, gy);
+      ctx.moveTo(gx, gy - gs);
+      ctx.lineTo(gx, gy + gs);
+      ctx.stroke();
+    }
+    ctx.restore();
   }
 
   if (inDanger) {
@@ -345,6 +518,30 @@ export function drawActiveBoss(
   const beamColor = cfg?.beamColor ?? '#FF2E93';
 
   ctx.save();
+
+  // Boss music / phase accent glow — pulsing aura tinted by boss color,
+  // shifts to attack beam color while telegraphing, emerald when exhausted.
+  if (!dying) {
+    const attacking = isAttackPhase(boss);
+    const auraCol = exhausted ? pal.emerald : attacking ? beamColor : bossColor;
+    const auraPulse = 0.5 + 0.5 * Math.sin(time * (attacking ? 9 : 3.2));
+    const auraR = (attacking ? 120 : 100) * s;
+    const grad = ctx.createRadialGradient(ex, ey, 0, ex, ey, auraR);
+    grad.addColorStop(0, hexToRgba(auraCol, 0.10 + auraPulse * 0.07));
+    grad.addColorStop(0.55, hexToRgba(auraCol, 0.05 + auraPulse * 0.03));
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(ex, ey, auraR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Thin accent ring marking the boss's combat phase
+    ctx.strokeStyle = hexToRgba(auraCol, 0.22 + auraPulse * 0.15);
+    ctx.lineWidth = Math.max(1, 1.4 * s);
+    ctx.beginPath();
+    ctx.arc(ex, ey, auraR * 0.72, 0, Math.PI * 2);
+    ctx.stroke();
+  }
 
   // 1. GPT 6.2 SOL
   if (boss.id === 'sol') {
@@ -694,6 +891,500 @@ export function drawWarpOutroHUD(
 }
 
 // ---------------------------------------------------------------------------
+// Rich arcade FX helpers (called by engine.ts for word/beam/boss effects)
+// ---------------------------------------------------------------------------
+
+/** Jagged polyline through `points`, subdividing each segment with
+ *  perpendicular jitter so bolts look electric rather than straight. */
+function jaggedPath(
+  ctx: CanvasRenderingContext2D,
+  points: { x: number; y: number }[],
+  amp: number,
+  subdivisions: number
+): void {
+  ctx.beginPath();
+  ctx.moveTo(points[0].x, points[0].y);
+  for (let i = 0; i < points.length - 1; i++) {
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len;
+    const ny = dx / len;
+    for (let k = 1; k <= subdivisions; k++) {
+      const f = k / subdivisions;
+      const jitter =
+        k === subdivisions ? 0 : (Math.random() * 2 - 1) * amp * (1 - Math.abs(f - 0.5) * 2);
+      ctx.lineTo(p1.x + dx * f + nx * jitter, p1.y + dy * f + ny * jitter);
+    }
+  }
+}
+
+/**
+ * Multi-segment jagged lightning arc: thick outer glow + bright core,
+ * plus 2-3 thinner fork branches and electric impact sparks.
+ */
+export function drawFractalLightning(
+  ctx: CanvasRenderingContext2D,
+  points: { x: number; y: number }[],
+  color: string,
+  alpha = 1,
+  scale = 1
+): void {
+  if (!points || points.length < 2) return;
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  const drawPass = (w: number, col: string, a: number, blur: number) => {
+    ctx.strokeStyle = col;
+    ctx.globalAlpha = a;
+    ctx.lineWidth = w;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = blur;
+    jaggedPath(ctx, points, 7 * scale, 4);
+    ctx.stroke();
+  };
+
+  // Outer glow -> mid arc -> white-hot core
+  drawPass(7 * scale, color, alpha * 0.3, 14 * scale);
+  drawPass(3.4 * scale, color, alpha * 0.85, 8 * scale);
+  drawPass(1.3 * scale, '#FFFFFF', alpha, 4 * scale);
+  ctx.shadowBlur = 0;
+
+  // Fork branches from mid-arc points
+  const forkCount = Math.min(3, points.length - 2);
+  for (let f = 0; f < forkCount; f++) {
+    const idx = 1 + Math.floor(Math.random() * (points.length - 2));
+    const p = points[idx];
+    const dir = Math.random() > 0.5 ? 1 : -1;
+    const len = (14 + Math.random() * 22) * scale;
+    const ang = dir * (0.5 + Math.random() * 0.9);
+    const tip = {
+      x: p.x + Math.cos(ang) * len,
+      y: p.y + Math.sin(ang) * len
+    };
+    ctx.strokeStyle = color;
+    ctx.globalAlpha = alpha * 0.55;
+    ctx.lineWidth = 1.1 * scale;
+    jaggedPath(ctx, [p, tip], 4 * scale, 3);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = alpha;
+
+  // Impact sparks at the arc head
+  const head = points[points.length - 1];
+  for (let i = 0; i < 6; i++) {
+    const ang = Math.random() * Math.PI * 2;
+    const len = (3 + Math.random() * 9) * scale;
+    ctx.strokeStyle = i % 2 === 0 ? '#FFFFFF' : color;
+    ctx.globalAlpha = alpha * (0.5 + Math.random() * 0.5);
+    ctx.lineWidth = Math.max(0.8, 1.2 * scale);
+    ctx.beginPath();
+    ctx.moveTo(head.x, head.y);
+    ctx.lineTo(head.x + Math.cos(ang) * len, head.y + Math.sin(ang) * len);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/**
+ * Explosion: glowing inner fireball flash + primary shockwave ring +
+ * secondary chromatic halo ring. `r` is the current radius, `maxR` the cap.
+ */
+export function drawExplosionRing(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  r: number,
+  maxR: number,
+  color: string,
+  alpha = 1,
+  scale = 1
+): void {
+  if (r <= 0 || maxR <= 0) return;
+  const prog = Math.min(1, r / maxR);
+  const inv = 1 - prog;
+  ctx.save();
+
+  // Inner fireball flash — brightest early, collapses fast
+  const fireR = Math.max(1, r * (0.55 + inv * 0.45));
+  const fireA = alpha * Math.min(1, inv * 2.2);
+  const grad = ctx.createRadialGradient(x, y, 0, x, y, fireR);
+  grad.addColorStop(0, '#FFFFFF');
+  grad.addColorStop(0.35, hexToRgba(color, 0.9 * fireA));
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.globalAlpha = Math.min(1, fireA + 0.25);
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(x, y, fireR, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Primary shockwave ring
+  ctx.globalAlpha = alpha * inv;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = Math.max(1, (5 * inv + 0.8) * scale);
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 16 * scale * inv;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Secondary chromatic halo ring (magenta offset)
+  ctx.globalAlpha = alpha * inv * 0.6;
+  ctx.strokeStyle = '#FF2E93';
+  ctx.lineWidth = Math.max(0.8, 2.2 * scale * inv);
+  ctx.shadowColor = '#FF2E93';
+  ctx.shadowBlur = 10 * scale * inv;
+  ctx.beginPath();
+  ctx.arc(x, y, r * 1.14, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+/**
+ * Triple-layer laser beam: wide translucent glow + saturated outer beam
+ * + blazing white inner core, with perpendicular flare sparks.
+ */
+export function drawHyperBeam(
+  ctx: CanvasRenderingContext2D,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  width: number,
+  color: string,
+  alpha = 1,
+  scale = 1
+): void {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len = Math.hypot(dx, dy);
+  if (len < 1) return;
+  const ux = dx / len;
+  const uy = dy / len;
+  const px = -uy;
+  const py = ux;
+
+  ctx.save();
+  ctx.lineCap = 'round';
+
+  const layer = (w: number, col: string, a: number, blur: number) => {
+    ctx.strokeStyle = col;
+    ctx.globalAlpha = a;
+    ctx.lineWidth = w;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = blur;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+  };
+
+  layer(width * 3.2 * scale, color, alpha * 0.14, 18 * scale);
+  layer(width * 1.4 * scale, color, alpha * 0.55, 10 * scale);
+  layer(width * scale, color, alpha * 0.95, 0);
+  layer(width * 0.38 * scale, '#FFFFFF', alpha, 6 * scale);
+  ctx.shadowBlur = 0;
+
+  // Perpendicular flare sparks along the beam
+  const sparkCount = Math.max(3, Math.floor(len / (46 * scale)));
+  for (let i = 0; i < sparkCount; i++) {
+    const f = (i + 0.5) / sparkCount;
+    const bx = x1 + dx * f;
+    const by = y1 + dy * f;
+    const side = i % 2 === 0 ? 1 : -1;
+    const sl = (4 + Math.random() * 8) * scale * (width / 4 + 0.5);
+    ctx.strokeStyle = i % 3 === 0 ? '#FFFFFF' : color;
+    ctx.globalAlpha = alpha * 0.7;
+    ctx.lineWidth = Math.max(0.8, 1.1 * scale);
+    ctx.beginPath();
+    ctx.moveTo(bx - px * sl * 0.4, by - py * sl * 0.4);
+    ctx.lineTo(bx + px * sl * side, by + py * sl * side);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/**
+ * Gravity vortex: spinning dark singularity core + 4 logarithmic spiral
+ * accretion arms + bright event-horizon ring. `angle` spins over time.
+ */
+export function drawVortexSwirl(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number,
+  angle: number,
+  color: string,
+  alpha = 1,
+  scale = 1
+): void {
+  if (radius <= 0) return;
+  ctx.save();
+
+  // Accretion glow disc
+  const disc = ctx.createRadialGradient(x, y, 0, x, y, radius);
+  disc.addColorStop(0, 'rgba(10,6,24,0.9)');
+  disc.addColorStop(0.55, hexToRgba(color, 0.28 * alpha));
+  disc.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = disc;
+  ctx.beginPath();
+  ctx.arc(x, y, radius, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 4 logarithmic spiral accretion arms
+  ctx.lineCap = 'round';
+  for (let arm = 0; arm < 4; arm++) {
+    const armOffset = (arm * Math.PI) / 2;
+    ctx.strokeStyle = arm % 2 === 0 ? color : '#FFB800';
+    ctx.globalAlpha = alpha * (arm % 2 === 0 ? 0.75 : 0.5);
+    ctx.lineWidth = Math.max(1, 2.2 * scale);
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 8 * scale;
+    ctx.beginPath();
+    const steps = 26;
+    for (let i = 0; i <= steps; i++) {
+      const f = i / steps;
+      const rad = radius * (0.18 + 0.82 * f);
+      const a = angle + armOffset + f * 2.6; // logarithmic-ish spiral
+      const px = x + Math.cos(a) * rad;
+      const py = y + Math.sin(a) * rad * 0.92;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+  }
+  ctx.shadowBlur = 0;
+
+  // Dark singularity core
+  ctx.fillStyle = 'rgba(4,2,12,0.95)';
+  ctx.beginPath();
+  ctx.arc(x, y, radius * 0.22, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Event horizon ring — purple inner, gold outer
+  ctx.strokeStyle = hexToRgba(color, 0.9 * alpha);
+  ctx.lineWidth = Math.max(1, 2.4 * scale);
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 12 * scale;
+  ctx.beginPath();
+  ctx.arc(x, y, radius * 0.24, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.strokeStyle = hexToRgba('#FFB800', 0.7 * alpha);
+  ctx.lineWidth = Math.max(0.8, 1.2 * scale);
+  ctx.beginPath();
+  ctx.arc(x, y, radius * 0.3, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * Full-viewport cryo overlay: icy blue vignette along the edges plus
+ * drifting frost crystals while the formation is frozen.
+ */
+export function drawCryoFieldOverlay(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  cryoTimer: number,
+  time: number
+): void {
+  if (cryoTimer <= 0) return;
+  const strength = Math.min(1, cryoTimer / 2.5);
+  ctx.save();
+
+  // Edge vignette — icy blue creeping in from the borders
+  const cx = width / 2;
+  const cy = height / 2;
+  const grad = ctx.createRadialGradient(cx, cy, Math.min(width, height) * 0.32, cx, cy, Math.max(width, height) * 0.75);
+  grad.addColorStop(0, 'rgba(125,211,252,0)');
+  grad.addColorStop(1, `rgba(125,211,252,${0.28 * strength})`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, width, height);
+
+  // Secondary linear frost bands on left/right edges
+  const band = ctx.createLinearGradient(0, 0, width * 0.12, 0);
+  band.addColorStop(0, `rgba(186,230,253,${0.16 * strength})`);
+  band.addColorStop(1, 'rgba(186,230,253,0)');
+  ctx.fillStyle = band;
+  ctx.fillRect(0, 0, width * 0.12, height);
+  const band2 = ctx.createLinearGradient(width, 0, width * 0.88, 0);
+  band2.addColorStop(0, `rgba(186,230,253,${0.16 * strength})`);
+  band2.addColorStop(1, 'rgba(186,230,253,0)');
+  ctx.fillStyle = band2;
+  ctx.fillRect(width * 0.88, 0, width * 0.12, height);
+
+  // Drifting frost crystals
+  const count = 42;
+  for (let i = 0; i < count; i++) {
+    const hx = ((i * 73 + 19) % 100) / 100;
+    const hy = ((i * 41 + 7) % 100) / 100;
+    const drift = (time * (6 + (i % 5) * 3) + i * 37) % (height + 40);
+    const fy = (hy * height * 0.6 + drift) % (height + 40) - 20;
+    const fx = hx * width + Math.sin(time * 0.8 + i) * 14;
+    const tw = 0.5 + 0.5 * Math.sin(time * 3 + i * 1.7);
+    const edgeBias = Math.min(fx, width - fx) / (width * 0.5); // brighter near edges
+    ctx.globalAlpha = (0.12 + tw * 0.3) * strength * (0.5 + (1 - edgeBias) * 0.8);
+    ctx.fillStyle = '#E0F2FE';
+    const sz = 1 + (i % 3);
+    ctx.fillRect(fx - sz / 2, fy - sz / 2, sz, sz);
+  }
+  ctx.restore();
+}
+
+/** Crisp star-shaped neon muzzle flash at ship pylons. */
+export function drawMuzzleFlash(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  color: string,
+  radius: number,
+  alpha = 1
+): void {
+  if (radius <= 0 || alpha <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(x, y);
+
+  // Glow halo
+  ctx.fillStyle = hexToRgba(color, 0.3);
+  ctx.beginPath();
+  ctx.arc(0, 0, radius * 1.6, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 8-point star
+  ctx.fillStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = radius * 1.2;
+  ctx.beginPath();
+  const spikes = 8;
+  for (let i = 0; i < spikes * 2; i++) {
+    const ang = (Math.PI / spikes) * i - Math.PI / 2;
+    const rr = i % 2 === 0 ? radius : radius * 0.38;
+    const px = Math.cos(ang) * rr;
+    const py = Math.sin(ang) * rr;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  // White-hot core
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.beginPath();
+  ctx.arc(0, 0, radius * 0.32, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+/**
+ * Glowing duplicated-word token chip streaming from a multi-kill
+ * toward the top context HUD.
+ */
+export function drawMultiKillTokenChip(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  label: string,
+  color: string,
+  alpha = 1,
+  scale = 1
+): void {
+  if (alpha <= 0) return;
+  ctx.save();
+  ctx.font = `800 ${Math.round(11 * scale)}px "JetBrains Mono", monospace`;
+  const tw = ctx.measureText(label).width;
+  const padX = 9 * scale;
+  const h = 20 * scale;
+  const w = tw + padX * 2;
+
+  ctx.globalAlpha = alpha;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 10 * scale;
+  ctx.fillStyle = 'rgba(9,10,15,0.85)';
+  ctx.strokeStyle = color;
+  ctx.lineWidth = Math.max(1, 1.4 * scale);
+  ctx.beginPath();
+  ctx.roundRect(x - w / 2, y - h / 2, w, h, 5 * scale);
+  ctx.fill();
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = color;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, x, y + 0.5 * scale);
+  ctx.restore();
+}
+
+/**
+ * Tapered glowing Bezier plasma bolt with a bright white leading tip
+ * and a chromatic ribbon trail. `trail` is ordered oldest -> newest;
+ * the LAST point is the head.
+ */
+export function drawBoltWithGlow(
+  ctx: CanvasRenderingContext2D,
+  trail: { x: number; y: number }[],
+  color: string,
+  piercing = false,
+  scale = 1
+): void {
+  if (!trail || trail.length < 2) return;
+  const head = trail[trail.length - 1];
+  const tail = trail[0];
+  const baseW = (piercing ? 3.4 : 2.4) * scale;
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  const strokeTrail = (widthFn: (f: number) => number, col: string, a: number, blur: number) => {
+    ctx.strokeStyle = col;
+    ctx.globalAlpha = a;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = blur;
+    // Draw as segmented strokes so width can taper toward the tail
+    for (let i = trail.length - 1; i > 0; i--) {
+      const f = i / (trail.length - 1); // 1 = head
+      ctx.lineWidth = Math.max(0.4, widthFn(f));
+      ctx.beginPath();
+      ctx.moveTo(trail[i - 1].x, trail[i - 1].y);
+      ctx.lineTo(trail[i].x, trail[i].y);
+      ctx.stroke();
+    }
+  };
+
+  // Chromatic ribbon trail — magenta fringe
+  strokeTrail((f) => baseW * 2.6 * f + 0.3, 'rgba(255,46,147,0.35)', 1, 10 * scale);
+  // Saturated outer beam
+  strokeTrail((f) => baseW * 1.5 * f + 0.3, color, 0.9, 6 * scale);
+  // Bright inner core
+  strokeTrail((f) => baseW * 0.6 * f + 0.2, '#FFFFFF', 1, 0);
+  ctx.shadowBlur = 0;
+
+  // Blazing white leading tip
+  ctx.fillStyle = '#FFFFFF';
+  ctx.shadowColor = '#FFFFFF';
+  ctx.shadowBlur = 12 * scale;
+  ctx.beginPath();
+  ctx.arc(head.x, head.y, Math.max(1.6, baseW * 0.9), 0, Math.PI * 2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // Subtle tail ember
+  ctx.fillStyle = hexToRgba(color, 0.5);
+  ctx.beginPath();
+  ctx.arc(tail.x, tail.y, Math.max(0.8, baseW * 0.4), 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------------------
 // 1200x675 PNG Flight Recorder Certificate
 // ---------------------------------------------------------------------------
 
@@ -713,6 +1404,9 @@ export interface CertificateParams {
   bossesDefeated: BossId[] | null;
   typedWords: string[];
   savantVerdict: SavantVerdict | null;
+  /** Optional Stage-A2 harness stats shown on the certificate. */
+  harnessWaves?: number;
+  duplicatedWords?: number;
 }
 
 export interface CertificateResult {
@@ -923,6 +1617,22 @@ export function generateCertificatePNG(params: CertificateParams): CertificateRe
     ctx.font = '800 28px "JetBrains Mono", monospace';
     ctx.fillText(String(m.v).slice(0, 12), bx + 18, 536);
   });
+
+  // Optional harness stats strip (Stage A2)
+  const extraStats: string[] = [];
+  if (typeof params.harnessWaves === 'number' && params.harnessWaves > 0) {
+    extraStats.push(`HARNESS WAVES ${params.harnessWaves}`);
+  }
+  if (typeof params.duplicatedWords === 'number' && params.duplicatedWords > 0) {
+    extraStats.push(`DUPLICATED WORDS ${params.duplicatedWords}`);
+  }
+  if (extraStats.length > 0) {
+    ctx.fillStyle = pal.violet;
+    ctx.font = '800 12px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(extraStats.join('  ·  '), W / 2, 580);
+    ctx.textAlign = 'left';
+  }
 
   ctx.fillStyle = pal.muted;
   ctx.font = '700 15px "JetBrains Mono", monospace';

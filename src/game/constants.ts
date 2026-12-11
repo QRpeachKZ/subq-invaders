@@ -13,7 +13,7 @@ import type {
 export const TARGET_TOKENS = 4_000_000;
 export const MILESTONE_SOL = 512_000;
 export const MILESTONE_OPUS = 1_000_000;
-export const MILESTONE_SUBQ = 4_000_000;
+export const MILESTONE_SUBQ = 1_900_000;
 
 export const BOSS_MAX_DURATION_SEC = 120;
 export const BOSS_INTRO_SEC = 2.0;
@@ -90,7 +90,7 @@ export const BOSS_CONFIGS: Record<BossId, BossConfig> = {
   subq: {
     id: 'subq',
     name: 'SUBQ',
-    subtitle: '4M SINGULARITY PRISM',
+    subtitle: '1.9M SINGULARITY PRISM',
     maxHp: 260,
     defenses: ['dodge', 'defend', 'counter', 'reflect'],
     color: '#00E5FF',
